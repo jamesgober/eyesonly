@@ -58,7 +58,7 @@ impl Readers {
     }
 
     /// Claim a free slot near `hint` for the gate at `gate`.
-    fn claim(&self, gate: usize, hint: usize) -> Option<usize> {
+    fn claim(&self, gate: usize, hint: usize) -> Option<Seat> {
         let count = self.slots.len();
         for probe in 0..PROBES.min(count) {
             let index = hint.wrapping_add(probe) % count;
@@ -67,7 +67,7 @@ impl Readers {
                 .compare_exchange(0, gate, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                return Some(index);
+                return Seat::new(index);
             }
         }
         None
@@ -82,13 +82,29 @@ impl Readers {
 }
 
 /// Proof that a reader announced itself at one gate.
+///
+/// It is one word, and a read hands it around by value, so anything
+/// added here is paid for on every read.
 #[derive(Debug)]
 pub(crate) struct Ticket {
     /// The slot the reader holds, or `None` if it is counted in the
     /// gate's own counter.
-    slot: Option<usize>,
-    /// The gate it was issued by.
-    gate: usize,
+    slot: Option<Seat>,
+}
+
+/// The index of a slot, kept one higher so that zero is free to mean
+/// "no slot" and "no ticket".
+#[derive(Clone, Copy, Debug)]
+struct Seat(core::num::NonZeroUsize);
+
+impl Seat {
+    fn new(index: usize) -> Option<Self> {
+        core::num::NonZeroUsize::new(index.wrapping_add(1)).map(Self)
+    }
+
+    fn index(self) -> usize {
+        self.0.get() - 1
+    }
 }
 
 /// One value that can be read by many and removed by one.
@@ -132,8 +148,24 @@ impl<V> Gate<V> {
     ///
     /// A ticket must be handed back with [`leave`](Self::leave), with
     /// the same `readers`.
+    ///
+    /// This is the read path, so it is written out here and not in
+    /// terms of [`try_enter`](Self::try_enter): carrying a value that
+    /// is almost never there back through the return costs a third of
+    /// a read.
     pub(crate) fn enter(&self, readers: &Readers, hint: usize) -> Option<Ticket> {
-        self.try_enter(readers, hint).ok()
+        let gate = self.address();
+        let slot = readers.claim(gate, hint);
+        if slot.is_none() {
+            let _ = self.crowd.fetch_add(1, Ordering::SeqCst);
+        }
+        let ticket = Ticket { slot };
+        if self.state.load(Ordering::SeqCst) == OPEN {
+            Some(ticket)
+        } else {
+            self.leave(readers, ticket);
+            None
+        }
     }
 
     /// As [`enter`](Self::enter), but drops nothing: if the gate is
@@ -146,7 +178,7 @@ impl<V> Gate<V> {
         if slot.is_none() {
             let _ = self.crowd.fetch_add(1, Ordering::SeqCst);
         }
-        let ticket = Ticket { slot, gate };
+        let ticket = Ticket { slot };
         if self.state.load(Ordering::SeqCst) == OPEN {
             Ok(ticket)
         } else {
@@ -176,15 +208,24 @@ impl<V> Gate<V> {
     /// Hand a ticket back. If the gate was closed meanwhile and this was
     /// the last reader, the value is dropped here.
     pub(crate) fn leave(&self, readers: &Readers, ticket: Ticket) {
-        drop(self.leave_taking(readers, ticket));
+        self.own(readers, &ticket);
+        match ticket.slot {
+            Some(seat) => readers.slots[seat.index()].0.store(0, Ordering::SeqCst),
+            None => {
+                let _ = self.crowd.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if self.state.load(Ordering::SeqCst) == CLOSED {
+            drop(self.finish(readers));
+        }
     }
 
     /// Hand a ticket back. If the gate was closed meanwhile and this was
     /// the last reader, the value comes back to the caller.
     pub(crate) fn leave_taking(&self, readers: &Readers, ticket: Ticket) -> Option<V> {
-        self.own(&ticket);
+        self.own(readers, &ticket);
         match ticket.slot {
-            Some(index) => readers.slots[index].0.store(0, Ordering::SeqCst),
+            Some(seat) => readers.slots[seat.index()].0.store(0, Ordering::SeqCst),
             None => {
                 let _ = self.crowd.fetch_sub(1, Ordering::SeqCst);
             }
@@ -229,7 +270,7 @@ impl<V> Gate<V> {
             }
         }
 
-        self.own(&ticket);
+        self.own(readers, &ticket);
         let inside = Inside {
             gate: self,
             readers,
@@ -276,9 +317,16 @@ impl<V> Gate<V> {
 
     /// Stop if `ticket` was issued by another gate. Reading or leaving
     /// on the strength of it would break the rule this file keeps.
-    fn own(&self, ticket: &Ticket) {
-        if ticket.gate != self.address() {
-            foreign_ticket();
+    ///
+    /// A reader's slot holds the address of the gate it announced itself
+    /// at until it leaves, so the slot says whose ticket this is. A
+    /// reader counted in a gate's own counter, which happens only when
+    /// the slots near it are all taken, carries nothing to check.
+    fn own(&self, readers: &Readers, ticket: &Ticket) {
+        if let Some(seat) = ticket.slot {
+            if readers.slots[seat.index()].0.load(Ordering::SeqCst) != self.address() {
+                foreign_ticket();
+            }
         }
     }
 
