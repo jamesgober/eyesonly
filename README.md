@@ -102,6 +102,43 @@ match SecretString::strict("s3cr3t") {
 }
 ```
 
+## Sealed and encrypted secrets
+
+Two stronger containers are there for the few secrets that warrant them. Both cost something on
+every read, so neither is the default.
+
+```rust
+use eyesonly::{Error, Sealed};
+
+fn main() -> Result<(), Error> {
+    // Unreadable between reads: the pages have no access until `with` opens them.
+    match Sealed::new([0x2Au8; 32]) {
+        Ok(key) => {
+            let first = key.with(|k| k[0])?;
+            assert_eq!(first, 0x2A);
+            assert!(key.is_sealed());
+        }
+        // Not every platform can take access away from memory.
+        Err(Error::SealUnsupported) => {}
+        Err(other) => return Err(other),
+    }
+    Ok(())
+}
+```
+
+| | `Secret` | `Sealed` | `Encrypted` |
+|---|---|---|---|
+| Between reads | readable by anything that has the address | no access: a stray read stops the process | ciphertext |
+| A read costs | a pointer dereference | two system calls, about 1.6 µs | one pass of your cipher, about 0.9 µs for 32 bytes |
+| Memory | 16 bytes and up, in shared pages | a page of its own and two guard pages | the secret twice, plus nonce and tag |
+| Needs | nothing | Linux, Android, an Apple system or Windows | a cipher you supply |
+
+`Encrypted` keeps a secret as ciphertext and decrypts it, into protected memory, only for the
+length of a read. The crate has no cipher of its own: you give it one through the `Cipher` trait,
+and the [API reference](./docs/API.md#cipher-and-ciphererror) shows ChaCha20-Poly1305 in twenty
+lines. Its key lives in the same process, so this guards against a read of part of your memory,
+not all of it.
+
 ## The vault
 
 A `Vault` keeps secrets by name, so the rest of a program asks for "the database password" and
@@ -200,6 +237,13 @@ I would rather you know what this does not do.
   Use `SecretString` and `SecretSlice`.
 - **The comparison is written in Rust.** It has no data-dependent exit and the compiler is kept
   from adding one, which is common practice and not a proof.
+- **A sealed secret is open while it is read,** to every thread in the process, and stays open
+  until the last of several readers is done. On Windows it is not locked in RAM while sealed,
+  because a page with no access cannot be; see the
+  [platform notes](./docs/PLATFORM-NOTES.md#sealed-secrets).
+- **An encrypted secret's key is in the same process.** It is ciphertext to something that reads
+  part of your memory and plaintext to something that reads all of it. The cipher is yours to
+  choose, and the result is as good as that choice.
 - **A private vault entry is a rule of the API, not a wall in memory.** It stops the master key
   from being fetched because fetching was easy to write. Code in your process that goes around
   the API is not stopped by it.
@@ -276,6 +320,10 @@ wrap it: `Secret::from(Zeroized(their_key))`.
 - **Honest reporting** - `protection()` says what the system did, `Protection::supported()` what
   it can do, and `strict()` refuses a value that could not be locked.
 - **Timing-safe comparison** - `ct_eq` for tokens, keys and MAC tags. No `==`.
+- **Sealed secrets** - `Sealed` keeps a secret in pages that have no access between reads, so a
+  stray pointer stops the process and gets nothing.
+- **Encrypted secrets** - `Encrypted` keeps a secret as ciphertext under a cipher you supply and
+  decrypts it only for the length of a read.
 - **Careful serde** - `Deserialize` behind the `serde` feature with errors that never quote the
   value; `Serialize` only for types that opt in.
 - **A vault of named secrets** - one-time, timed, scoped and saved entries; private entries;
@@ -313,17 +361,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-eyesonly = "0.2"
+eyesonly = "0.3"
 
 # With optional features:
-eyesonly = { version = "0.2", features = [
+eyesonly = { version = "0.3", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
     "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
 # Without std: no vault and no operating-system protection, still redacted and wiped
-eyesonly = { version = "0.2", default-features = false }
+eyesonly = { version = "0.3", default-features = false }
 ```
 
 ## Quick Start
@@ -370,9 +418,9 @@ fn main() {
 
 ## Status
 
-0.2 has both layers: the single secret and the vault. Still to come before 1.0 are a growable
-secret buffer, a mode that makes a secret unreadable between reads, and encryption while idle.
-0.x releases may change the API; changes are listed in the [changelog](./CHANGELOG.md).
+0.3 has everything I planned for 1.0: the single secret, the sealed and encrypted secrets, and
+the vault. What is left is time in real use. 0.x releases may change the API; changes are listed
+in the [changelog](./CHANGELOG.md).
 
 ## Performance
 
@@ -381,9 +429,12 @@ whether it is a plain `Box`, a `secrecy` secret or an `eyesonly` secret. Making 
 takes 18 ns, against 20 ns for a `Box` and 22 ns for `secrecy`. A secret larger than a quarter of
 a chunk (4 KiB on most systems) gets a mapping of its own, which costs system calls.
 
+The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 1.6 µs
+and of an `Encrypted` one about 0.9 µs for 32 bytes with ChaCha20-Poly1305.
+
 Reading a key from the vault by name takes 20 ns on one thread. With eight threads reading the
-same key it takes 32 ns by name and 13 ns through a handle, where a `RwLock<HashMap>` takes 205 ns
-and a `Mutex<HashMap>` 1.1 µs. The full tables and the method are in
+same key it takes 24 ns by name and 13 ns through a handle, where a `RwLock<HashMap>` takes 220 ns
+and a `Mutex<HashMap>` 1.3 µs. The full tables and the method are in
 [docs/PERFORMANCE.md](./docs/PERFORMANCE.md).
 
 ## Documentation & Resources

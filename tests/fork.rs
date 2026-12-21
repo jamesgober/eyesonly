@@ -13,7 +13,7 @@
 ))]
 #![allow(clippy::unwrap_used)]
 
-use eyesonly::{ExposeSecret, Protection, Secret, SecretBytes, SecretString, Wipe};
+use eyesonly::{ExposeSecret, Protection, Sealed, Secret, SecretBytes, SecretString, Wipe};
 
 extern "C" {
     fn fork() -> i32;
@@ -172,6 +172,26 @@ fn the_child_can_fork_again() {
     assert_eq!(code, 0);
 }
 
+fn a_sealed_secret_is_zero_in_the_child() {
+    let key = Sealed::new([0xABu8; 32]).unwrap();
+    let mut scratch = Sealed::new([0x44u8; 16]).unwrap();
+    let hidden = key.protection().fork_excluded;
+    let code = in_child(|| {
+        let expected = if hidden { [0u8; 32] } else { [0xABu8; 32] };
+        // The child can open it, finds no key in it, and can close it.
+        let read = key.with(|key| *key) == Ok(expected) && key.is_sealed();
+        // And it can still write to, and drop, a sealed secret.
+        let wrote = scratch.with_mut(|bytes| bytes.fill(1)).is_ok()
+            && scratch.with(|bytes| bytes[15]) == Ok(1);
+        drop(scratch);
+        read && wrote
+    });
+    assert_eq!(code, 0);
+    // The parent's copy is untouched and still sealed.
+    assert_eq!(key.with(|key| *key), Ok([0xABu8; 32]));
+    assert!(key.is_sealed());
+}
+
 #[test]
 fn test_fork_behaviour() {
     assert!(Protection::supported().fork_excluded);
@@ -180,4 +200,5 @@ fn test_fork_behaviour() {
     values_with_pointers_are_inherited_whole();
     a_refused_lock_only_costs_the_lock();
     the_child_can_fork_again();
+    a_sealed_secret_is_zero_in_the_child();
 }

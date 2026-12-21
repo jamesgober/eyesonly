@@ -58,6 +58,18 @@ pub(crate) unsafe fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> bool {
 /// None; the signature matches the other backends.
 pub(crate) unsafe fn include_in_dumps(_ptr: *mut u8, _len: usize) {}
 
+/// Nothing is locked here, so there is nothing to keep.
+pub(crate) const SEAL_KEEPS_LOCK: bool = false;
+
+/// Always fails.
+///
+/// # Safety
+///
+/// None; the signature matches the other backends.
+pub(crate) unsafe fn protect(_ptr: *mut u8, _len: usize, _access: super::Access) -> bool {
+    false
+}
+
 /// Always fails.
 ///
 /// # Safety

@@ -47,6 +47,40 @@
 //! secret, [`Protection::supported`] what the platform can do, and
 //! [`Secret::strict`] refuses to store a value that could not be locked.
 //!
+//! # Two stronger protections
+//!
+//! With `std`, two more containers are there for the few secrets that
+//! warrant them. Neither is free, so neither is the default.
+//!
+//! A `Sealed` secret lives in pages of its own that have no access at
+//! all between reads. A stray pointer or an over-read that lands on it
+//! stops the process and gets nothing. Each read costs two system
+//! calls.
+//!
+//! ```
+//! # #[cfg(feature = "std")] {
+//! use eyesonly::{Error, Sealed};
+//!
+//! match Sealed::new([0x2Au8; 32]) {
+//!     Ok(key) => {
+//!         let first = key.with(|key| key[0])?;
+//!         assert_eq!(first, 0x2A);
+//!         assert!(key.is_sealed());
+//!     }
+//!     // Not every platform can take access away from memory.
+//!     Err(Error::SealUnsupported) => {}
+//!     Err(other) => return Err(other),
+//! }
+//! # }
+//! # Ok::<(), eyesonly::Error>(())
+//! ```
+//!
+//! An `Encrypted` secret is kept as ciphertext and decrypted, into
+//! protected memory, only for the length of a read. The cipher is one
+//! you supply through the `Cipher` trait; the crate has none of its
+//! own. Its key is in the same process, so this guards against a read
+//! of part of the process's memory, not all of it.
+//!
 //! # A vault of named secrets
 //!
 //! With `std`, a `Vault` keeps secrets by name for the whole program.
@@ -114,9 +148,9 @@
 //!
 //! # Features
 //!
-//! * `std` (default): the operating-system protections, the vault and
-//!   `std::error::Error`. Without it the crate is `no_std` and needs
-//!   `alloc`.
+//! * `std` (default): the operating-system protections, sealed and
+//!   encrypted secrets, the vault and `std::error::Error`. Without it
+//!   the crate is `no_std` and needs `alloc`.
 //! * `serde`: `Deserialize` for secrets, and `Serialize` for types that
 //!   opt in with `SerializableSecret`.
 //! * `zeroize`: `zeroize::Zeroize` for [`Secret`], and `Zeroized` to hold
@@ -136,9 +170,13 @@ extern crate alloc;
 extern crate std;
 
 mod ct;
+#[cfg(feature = "std")]
+mod encrypted;
 mod error;
 mod mem;
 mod protection;
+#[cfg(feature = "std")]
+mod sealed;
 mod secret;
 #[cfg(feature = "std")]
 mod sys;
@@ -152,8 +190,14 @@ mod serde_impl;
 mod zeroize_impl;
 
 pub use crate::ct::ct_eq;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use crate::encrypted::{Cipher, CipherError, Encrypted};
 pub use crate::error::Error;
 pub use crate::protection::Protection;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use crate::sealed::{Sealed, SealedBytes, SealedString};
 pub use crate::secret::{
     CloneableSecret, ExposeSecret, ExposeSecretMut, IntoSecret, Secret, SecretBox, SecretBytes,
     SecretSlice, SecretString,

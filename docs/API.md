@@ -32,6 +32,15 @@
   - [Traits a secret has, and does not have](#traits-a-secret-has-and-does-not-have)
 - [Type aliases](#type-aliases)
 - [`Protection`](#protection-1)
+- [`Sealed<T>`](#sealedt)
+  - [`Sealed::new`](#sealednew)
+  - [`with` and `with_mut`](#with-and-with_mut)
+  - [`is_sealed` and `protection`](#is_sealed-and-protection)
+- [`Encrypted<C>`](#encryptedc)
+  - [`Cipher` and `CipherError`](#cipher-and-ciphererror)
+  - [`Encrypted::new`](#encryptednew)
+  - [`with` and `with_str`](#with-and-with_str)
+  - [`len` and `is_empty`](#len-and-is_empty)
 - [`Vault`](#vault)
   - [Making a vault](#making-a-vault)
   - [Adding entries](#adding-entries)
@@ -70,7 +79,7 @@
 
 | Feature | Default | What it adds |
 |---|---|---|
-| `std` | yes | Protected storage (page locking, dump and fork exclusion, guard pages), the [`Vault`](#vault), and `std::error::Error` for `Error`. Without it the crate is `no_std` and needs `alloc`. |
+| `std` | yes | Protected storage (page locking, dump and fork exclusion, guard pages), [`Sealed`](#sealedt), [`Encrypted`](#encryptedc), the [`Vault`](#vault), and `std::error::Error` for `Error`. Without it the crate is `no_std` and needs `alloc`. |
 | `serde` | no | `Deserialize` for secrets; `Serialize` for types that implement `SerializableSecret`. |
 | `zeroize` | no | `Zeroize` and `ZeroizeOnDrop` for `Secret`; `Zeroized<T>`. |
 | `crypt-io` | no | `HkdfSha256` and `HkdfSha512` for the vault's derived keys, from the `crypt-io` crate. Turns `std` on and needs Rust 1.85. |
@@ -87,6 +96,8 @@ minimum to 1.88 in 0.11.1, so on 1.85 to 1.87 pin it: `cargo update -p sha2 --pr
 | A fixed-size key | `Secret<[u8; N]>` |
 | Several values of one type | `SecretSlice<T>` |
 | A struct of your own | `Secret<YourType>` with a `Wipe` implementation |
+| A key that is read rarely and must not be readable in between | [`Sealed<[u8; N]>`](#sealedt) |
+| Bytes that should be ciphertext except while in use | [`Encrypted<C>`](#encryptedc) |
 
 Prefer `SecretString` to `Secret<String>` and `SecretSlice<T>` to `Secret<Vec<T>>`: the first of
 each pair keeps the contents in protected memory, the second only the pointer to them.
@@ -294,6 +305,8 @@ pub type SecretBox<T>   = Secret<T>;      // the name secrecy uses
 pub type SecretString   = Secret<str>;
 pub type SecretSlice<T> = Secret<[T]>;
 pub type SecretBytes    = Secret<[u8]>;
+pub type SealedString   = Sealed<str>;    // with `std`
+pub type SealedBytes    = Sealed<[u8]>;   // with `std`
 ```
 
 ## `Protection`
@@ -332,6 +345,216 @@ if Protection::supported().locked && !got.locked {
 ```
 
 [PLATFORM-NOTES.md](./PLATFORM-NOTES.md) says what each field covers on each system.
+
+## `Sealed<T>`
+
+```rust
+pub struct Sealed<T: ?Sized + Wipe> { /* private */ }
+```
+
+Needs `std`. A secret in pages of its own that have no access at all between reads. A stray
+pointer, an over-read from a neighbouring buffer or a bug in another library that touches those
+pages stops the process; it does not get the value. `with` opens the pages for reading, runs your
+closure and closes them again.
+
+It costs two system calls per read and at least one page of memory per secret, so it is for the
+few secrets that are read rarely and matter most. Everything a `Secret` gets applies as well:
+redacted `Debug`, wiped on drop, left out of crash dumps, guard pages.
+
+`Sealed<T>` is `Send` when `T` is `Send` and `Sync` when `T` is `Sync`. It has no `expose_secret`:
+a reference that outlived the read would point at closed pages.
+
+What is sealed is the value's own bytes. A struct with a `Vec` in it keeps the `Vec`'s contents
+outside the sealed pages, so store keys as arrays, text or bytes.
+
+### `Sealed::new`
+
+```rust
+pub fn new<V: IntoSecret<T>>(value: V) -> Result<Sealed<T>, Error>
+```
+
+Stores a value and seals it. It accepts what `Secret::from` accepts: a value, a `Box`, a `String`
+or `&str` for `SealedString`, a `Vec` or slice for `SealedBytes`.
+
+Errors: `SealUnsupported` on a platform or build that cannot take access away from memory, and
+`SealFailed` if it can but the operating system refused. Either way the value is wiped and
+dropped; a `Sealed` never holds a value it could not seal.
+
+```rust
+use eyesonly::{Error, Sealed, SealedString};
+
+match Sealed::new([0x42u8; 32]) {
+    Ok(key) => assert_eq!(key.with(|key| key[0]), Ok(0x42)),
+    Err(Error::SealUnsupported) => { /* fall back to a `Secret`, or refuse to start */ }
+    Err(other) => panic!("{other}"),
+}
+
+if let Ok(password) = SealedString::new("hunter2") {
+    assert_eq!(password.with(|p| p.len()), Ok(7));
+}
+```
+
+### `with` and `with_mut`
+
+```rust
+pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Error>
+pub fn with_mut<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> Result<R, Error>
+```
+
+`with` opens the pages for reading, runs `f` and closes them; `with_mut` does the same for
+writing. The pages are closed again even if `f` panics.
+
+Reads may nest and may come from several threads at once. The pages stay open while any read is
+going on and close when the last one ends. During that time the value is readable by every
+thread in the process, not only the ones inside `with`.
+
+Errors: `SealFailed` if the operating system would not open the pages.
+
+```rust
+use eyesonly::Sealed;
+
+if let Ok(mut key) = Sealed::new([0u8; 32]) {
+    // Fill it from your random source.
+    assert!(key.with_mut(|key| key.fill(0x11)).is_ok());
+    assert_eq!(key.with(|key| key[0]), Ok(0x11));
+}
+```
+
+### `is_sealed` and `protection`
+
+```rust
+pub fn is_sealed(&self) -> bool
+pub fn protection(&self) -> Protection
+```
+
+`is_sealed` is `true` except while a read is going on, and in the case that the operating system
+refused to close the pages after one, which should not happen.
+
+`protection` reports what the system did for the memory apart from sealing it. On Windows `locked`
+is `false`: taking access away from a page there also unlocks it from RAM, so a sealed secret can
+reach the page file while it is sealed. [PLATFORM-NOTES.md](./PLATFORM-NOTES.md#sealed-secrets)
+has the detail for each system.
+
+## `Encrypted<C>`
+
+```rust
+pub struct Encrypted<C: Cipher> { /* private */ }
+```
+
+Needs `std`. Secret bytes that are encrypted when they are stored and decrypted only for the
+length of a read. The encrypted form is fixed, so a read is one pass of the cipher and needs no
+new nonce. The decrypted bytes are in protected memory and are wiped when the read ends.
+
+The cipher's key is in the same process, so this does nothing against something that can read all
+of the process's memory. It helps against a read of part of it: an over-read that reaches the
+secret but not the key, a page that reaches swap, a partial dump.
+
+`eyesonly` has no cipher of its own. You supply one through `Cipher`.
+
+### `Cipher` and `CipherError`
+
+```rust
+pub trait Cipher: Send + Sync {
+    fn overhead(&self) -> usize;
+    fn seal(&self, plain: &[u8], sealed: &mut [u8]) -> Result<(), CipherError>;
+    fn open(&self, sealed: &[u8], plain: &mut [u8]) -> Result<(), CipherError>;
+}
+
+pub struct CipherError;
+```
+
+| Method | Contract |
+|---|---|
+| `overhead` | How many bytes longer the encrypted form is than the secret: nonce plus tag. Must not change. |
+| `seal` | Encrypt `plain` into `sealed`, which is `overhead()` bytes longer. Called once, when the secret is stored. |
+| `open` | Decrypt `sealed` into `plain`, which is `overhead()` bytes shorter, and fail if it is not what `seal` produced. Called once per read. `plain` is protected memory and all zeros on entry. |
+
+Use an authenticated cipher: ChaCha20-Poly1305, AES-256-GCM. Keep its key in a `Secret`. Decrypt
+straight into `plain`; a cipher that decrypts into a buffer of its own and copies the result
+across leaves a copy of the secret in that buffer.
+
+With the `chacha20poly1305` (0.10) and `getrandom` (0.3) crates:
+
+```rust
+use chacha20poly1305::{aead::AeadInPlace, ChaCha20Poly1305, KeyInit};
+use eyesonly::{Cipher, CipherError, ExposeSecret, Secret};
+
+struct ChaCha(Secret<[u8; 32]>);
+
+impl Cipher for ChaCha {
+    fn overhead(&self) -> usize {
+        12 + 16 // nonce and tag
+    }
+
+    fn seal(&self, plain: &[u8], sealed: &mut [u8]) -> Result<(), CipherError> {
+        let (body, rest) = sealed.split_at_mut(plain.len());
+        let (nonce, tag) = rest.split_at_mut(12);
+        getrandom::fill(nonce).map_err(|_| CipherError)?;
+        body.copy_from_slice(plain);
+        let cipher = ChaCha20Poly1305::new(self.0.expose_secret().into());
+        let made = cipher
+            .encrypt_in_place_detached((&*nonce).into(), b"", body)
+            .map_err(|_| CipherError)?;
+        tag.copy_from_slice(&made);
+        Ok(())
+    }
+
+    fn open(&self, sealed: &[u8], plain: &mut [u8]) -> Result<(), CipherError> {
+        let (body, rest) = sealed.split_at(plain.len());
+        let (nonce, tag) = rest.split_at(12);
+        plain.copy_from_slice(body);
+        let cipher = ChaCha20Poly1305::new(self.0.expose_secret().into());
+        cipher
+            .decrypt_in_place_detached(nonce.into(), b"", plain, tag.into())
+            .map_err(|_| CipherError)
+    }
+}
+```
+
+### `Encrypted::new`
+
+```rust
+pub fn new(secret: SecretBytes, cipher: C) -> Result<Encrypted<C>, Error>
+```
+
+Encrypts `secret` under `cipher` and wipes the original. For text, pass
+`SecretString::into_bytes()` and read it back with `with_str`.
+
+Errors: `Cipher` if `seal` failed.
+
+### `with` and `with_str`
+
+```rust
+pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, Error>
+pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> Result<R, Error>
+```
+
+Decrypts the secret, runs `f` on it and wipes the decrypted bytes, also if `f` panics.
+
+One reader at a time decrypts into memory kept for the purpose. A read that arrives while another
+is going on, from another thread or from inside the first, gets protected memory of its own for
+as long as it lasts, so nobody waits.
+
+Errors: `Cipher` if the encrypted bytes no longer pass the cipher's check, which means they were
+changed from outside. `with_str` also returns `InvalidUtf8` if the bytes are not UTF-8.
+
+```rust
+use eyesonly::{Encrypted, SecretString};
+
+// `ChaCha` is the cipher from the section above.
+let password = SecretString::from("hunter2");
+let stored = Encrypted::new(password.into_bytes(), ChaCha(key))?;
+assert_eq!(stored.with_str(|text| text.len())?, 7);
+```
+
+### `len` and `is_empty`
+
+```rust
+pub fn len(&self) -> usize
+pub fn is_empty(&self) -> bool
+```
+
+The length of the secret, without decrypting it.
 
 ## `Vault`
 
@@ -941,6 +1164,9 @@ pub enum Error {
     Kdf,
     Store,
     NoStore,
+    SealUnsupported,
+    SealFailed,
+    Cipher,
 }
 ```
 
@@ -959,6 +1185,9 @@ pub enum Error {
 | `Kdf` | The key derivation function failed | `kdf` |
 | `Store` | The secret store failed | `store` |
 | `NoStore` | `saved()`, `load` or `erase` on a vault with no store | `no_store` |
+| `SealUnsupported` | `Sealed::new` on a platform or build that cannot take access away from memory | `seal_unsupported` |
+| `SealFailed` | The operating system refused to change the access of a sealed secret's pages | `seal_failed` |
+| `Cipher` | The cipher of an `Encrypted` failed, or the encrypted bytes no longer pass its check | `cipher` |
 
 `Error` is `Copy`, implements `Display`, and with `std` implements `std::error::Error`. `code()`
 returns a short stable name for logs and metrics. No error carries any part of a secret.

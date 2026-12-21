@@ -8,7 +8,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use crate::ct::ct_eq;
-use crate::mem::SecureBox;
+use crate::mem::{How, SecureBox};
 use crate::wipe::Wipe;
 use crate::{Error, Protection};
 
@@ -174,14 +174,14 @@ cloneable!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 impl<T: CloneableSecret, const N: usize> CloneableSecret for [T; N] {}
 
 mod sealed {
-    use crate::mem::SecureBox;
+    use crate::mem::{How, SecureBox};
     use crate::wipe::Wipe;
     use crate::Error;
 
     /// Moves a value into protected storage.
     pub trait Stash<T: ?Sized + Wipe> {
         /// On failure the value is wiped and dropped.
-        fn stash(self, strict: bool) -> Result<SecureBox<T>, Error>;
+        fn stash(self, how: How) -> Result<SecureBox<T>, Error>;
     }
 }
 
@@ -214,50 +214,50 @@ pub trait IntoSecret<T: ?Sized + Wipe>: sealed::Stash<T> {}
 impl<T: ?Sized + Wipe, V: sealed::Stash<T>> IntoSecret<T> for V {}
 
 impl<T: Wipe> sealed::Stash<T> for T {
-    fn stash(self, strict: bool) -> Result<SecureBox<T>, Error> {
-        SecureBox::new(self, strict)
+    fn stash(self, how: How) -> Result<SecureBox<T>, Error> {
+        SecureBox::new(self, how)
     }
 }
 
 impl<T: Wipe> sealed::Stash<T> for Box<T> {
-    fn stash(self, strict: bool) -> Result<SecureBox<T>, Error> {
-        SecureBox::from_box(self, strict)
+    fn stash(self, how: How) -> Result<SecureBox<T>, Error> {
+        SecureBox::from_box(self, how)
     }
 }
 
 impl sealed::Stash<str> for String {
-    fn stash(self, strict: bool) -> Result<SecureBox<str>, Error> {
-        SecureBox::from_string(self, strict)
+    fn stash(self, how: How) -> Result<SecureBox<str>, Error> {
+        SecureBox::from_string(self, how)
     }
 }
 
 impl sealed::Stash<str> for &str {
-    fn stash(self, strict: bool) -> Result<SecureBox<str>, Error> {
-        SecureBox::from_str(self, strict)
+    fn stash(self, how: How) -> Result<SecureBox<str>, Error> {
+        SecureBox::from_str(self, how)
     }
 }
 
 impl sealed::Stash<str> for Box<str> {
-    fn stash(self, strict: bool) -> Result<SecureBox<str>, Error> {
-        SecureBox::from_string(String::from(self), strict)
+    fn stash(self, how: How) -> Result<SecureBox<str>, Error> {
+        SecureBox::from_string(String::from(self), how)
     }
 }
 
 impl<T: Wipe> sealed::Stash<[T]> for Vec<T> {
-    fn stash(self, strict: bool) -> Result<SecureBox<[T]>, Error> {
-        SecureBox::from_vec(self, strict)
+    fn stash(self, how: How) -> Result<SecureBox<[T]>, Error> {
+        SecureBox::from_vec(self, how)
     }
 }
 
 impl<T: Wipe> sealed::Stash<[T]> for Box<[T]> {
-    fn stash(self, strict: bool) -> Result<SecureBox<[T]>, Error> {
-        SecureBox::from_vec(Vec::from(self), strict)
+    fn stash(self, how: How) -> Result<SecureBox<[T]>, Error> {
+        SecureBox::from_vec(Vec::from(self), how)
     }
 }
 
 impl<T: Wipe + Clone> sealed::Stash<[T]> for &[T] {
-    fn stash(self, strict: bool) -> Result<SecureBox<[T]>, Error> {
-        SecureBox::from_slice(self, strict)
+    fn stash(self, how: How) -> Result<SecureBox<[T]>, Error> {
+        SecureBox::from_slice(self, how)
     }
 }
 
@@ -265,7 +265,7 @@ impl<T: ?Sized + Wipe> Secret<T> {
     /// Store a value without insisting on a lock. This cannot be
     /// refused.
     fn store<V: IntoSecret<T>>(value: V) -> Self {
-        match value.stash(false) {
+        match value.stash(How::PLAIN) {
             Ok(inner) => Self { inner },
             Err(_) => never_refused(),
         }
@@ -385,7 +385,7 @@ impl<T: ?Sized + Wipe> Secret<T> {
     /// }
     /// ```
     pub fn strict<V: IntoSecret<T>>(value: V) -> Result<Self, Error> {
-        value.stash(true).map(|inner| Self { inner })
+        value.stash(How::STRICT).map(|inner| Self { inner })
     }
 
     /// Use the value in place.
@@ -526,7 +526,7 @@ impl Secret<[u8]> {
     /// ```
     #[must_use]
     pub fn zeroed(len: usize) -> Self {
-        match SecureBox::<[u8]>::zeroed(len, false) {
+        match SecureBox::<[u8]>::zeroed(len, How::PLAIN) {
             Ok(inner) => Self { inner },
             Err(_) => never_refused(),
         }

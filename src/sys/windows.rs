@@ -35,6 +35,7 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
 
 /// `SYSTEM_INFO` (sysinfoapi.h). The first member is a union of `dwOemId`
@@ -64,6 +65,7 @@ extern "system" {
     fn VirtualAlloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> BOOL;
     fn VirtualLock(address: *const c_void, size: usize) -> BOOL;
+    fn VirtualProtect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL;
     fn GetSystemInfo(info: *mut SYSTEM_INFO);
 }
 
@@ -280,6 +282,31 @@ pub(crate) unsafe fn include_in_dumps(ptr: *mut u8, _len: usize) {
     let unregister = unsafe { core::mem::transmute::<usize, WerUnregister>(addr) };
     // SAFETY: the block was registered by `exclude_from_dumps`.
     let _ = unsafe { unregister(ptr.cast_const().cast()) };
+}
+
+/// Whether a locked page stays locked while it has no access. On
+/// Windows it does not: `PAGE_NOACCESS` takes the page out of the
+/// working set, which undoes `VirtualLock`, and a page with no access
+/// cannot be locked again.
+pub(crate) const SEAL_KEEPS_LOCK: bool = false;
+
+/// Change what a range of pages may be used for.
+///
+/// # Safety
+///
+/// `[ptr, ptr + len)` must be whole committed pages of a mapping from
+/// [`map_guarded`], and nothing may be using the pages in a way the new
+/// access forbids.
+pub(crate) unsafe fn protect(ptr: *mut u8, len: usize, access: super::Access) -> bool {
+    let protect = match access {
+        super::Access::None => PAGE_NOACCESS,
+        super::Access::Read => PAGE_READONLY,
+        super::Access::ReadWrite => PAGE_READWRITE,
+    };
+    let mut old = 0u32;
+    // SAFETY: whole committed pages of our own mapping; `old` is a valid
+    // place for the previous protection, which the call requires.
+    unsafe { VirtualProtect(ptr.cast(), len, protect, &mut old) != 0 }
 }
 
 /// Windows has no `fork`: a child process never gets this memory.

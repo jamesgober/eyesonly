@@ -1,5 +1,5 @@
 //! What the vault costs: reading a named secret, alone and from eight
-//! threads at once, next to the maps one would write by hand.
+//! threads at once, next to the maps one would write without it.
 //!
 //! ```text
 //! cargo bench --manifest-path perf/Cargo.toml --bench vault

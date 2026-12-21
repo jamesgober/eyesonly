@@ -40,6 +40,7 @@ jobs:
       - run: cargo test --no-default-features --features serde,zeroize
       - run: cargo run --example basic
       - run: cargo run --example vault
+      - run: cargo run --example sealed
       - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"

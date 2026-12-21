@@ -8,6 +8,8 @@
 
 #[cfg(feature = "std")]
 pub(crate) mod pool;
+#[cfg(feature = "std")]
+pub(crate) mod seal;
 
 use alloc::alloc::{alloc as heap_alloc, dealloc as heap_dealloc, handle_alloc_error, Layout};
 #[cfg(not(feature = "std"))]
@@ -34,16 +36,51 @@ pub(crate) const HEAP: Protection = Protection {
     guard_pages: false,
 };
 
+/// How a value is to be stored.
+///
+/// The type is `pub` for the same reason [`SecureBox`] is.
+#[allow(unreachable_pub)]
+#[derive(Debug, Clone, Copy)]
+pub struct How {
+    /// The memory is locked, or the store fails.
+    pub(crate) strict: bool,
+    /// The value gets pages of its own, so their access can be changed
+    /// without touching another secret. Only the pool can do that, and
+    /// it needs `std`.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) alone: bool,
+}
+
+impl How {
+    /// Take every protection on offer and carry on without the rest.
+    pub(crate) const PLAIN: Self = Self {
+        strict: false,
+        alone: false,
+    };
+    /// Locked memory or nothing.
+    pub(crate) const STRICT: Self = Self {
+        strict: true,
+        alone: false,
+    };
+    /// Pages of its own.
+    #[cfg(feature = "std")]
+    pub(crate) const ALONE: Self = Self {
+        strict: false,
+        alone: true,
+    };
+}
+
 /// Get `size` bytes aligned to `align`.
 ///
-/// With `strict` the memory is locked or the call fails. A zero-sized
-/// request needs no memory.
+/// With `how.strict` the memory is locked or the call fails. A
+/// zero-sized request needs no memory.
 fn acquire(
     size: usize,
     align: usize,
-    strict: bool,
+    how: How,
     zeroable: bool,
 ) -> Result<(NonNull<u8>, Origin), Error> {
+    let strict = how.strict;
     if size == 0 {
         // Nothing to lock, but a strict request still fails where nothing
         // could be, so that success always means "locked".
@@ -57,7 +94,7 @@ fn acquire(
     }
     #[cfg(feature = "std")]
     {
-        if let Some(lease) = pool::alloc(size, align, strict, zeroable)? {
+        if let Some(lease) = pool::alloc(size, align, how, zeroable)? {
             return Ok((lease.ptr, lease.chunk + 1));
         }
     }
@@ -128,10 +165,10 @@ impl<T: Wipe> SecureBox<T> {
     ///
     /// The argument's own bytes are zeroed once the value has been
     /// copied out of them. On failure the value is wiped and dropped.
-    pub(crate) fn new(value: T, strict: bool) -> Result<Self, Error> {
+    pub(crate) fn new(value: T, how: How) -> Result<Self, Error> {
         let mut slot = MaybeUninit::new(value);
         let size = size_of::<T>();
-        match acquire(size, align_of::<T>(), strict, T::ZERO_VALID.0) {
+        match acquire(size, align_of::<T>(), how, T::ZERO_VALID.0) {
             Ok((raw, origin)) => {
                 // SAFETY: `slot` holds a `T`, `raw` has room for one, and
                 // the two do not overlap. After the copy `slot` is only
@@ -164,10 +201,10 @@ impl<T: Wipe> SecureBox<T> {
 impl<T: Wipe> SecureBox<T> {
     /// Move the value out of a box into protected memory, then zero the
     /// box's memory and free it.
-    pub(crate) fn from_box(source: Box<T>, strict: bool) -> Result<Self, Error> {
+    pub(crate) fn from_box(source: Box<T>, how: How) -> Result<Self, Error> {
         let size = size_of::<T>();
         let old = Box::into_raw(source);
-        let got = acquire(size, align_of::<T>(), strict, T::ZERO_VALID.0);
+        let got = acquire(size, align_of::<T>(), how, T::ZERO_VALID.0);
         // SAFETY: `old` points to the boxed value. On success it is moved
         // out bit for bit; on failure it is wiped and dropped in place.
         // Either way the box's memory then holds no live value, so it is
@@ -198,10 +235,10 @@ impl<T: Wipe> SecureBox<T> {
 impl<T: Wipe> SecureBox<[T]> {
     /// Move the elements of `source` into protected memory and wipe the
     /// vector's buffer, spare capacity included.
-    pub(crate) fn from_vec(mut source: Vec<T>, strict: bool) -> Result<Self, Error> {
+    pub(crate) fn from_vec(mut source: Vec<T>, how: How) -> Result<Self, Error> {
         let len = source.len();
         let size = size_of_val(source.as_slice());
-        match acquire(size, align_of::<T>(), strict, T::ZERO_VALID.0) {
+        match acquire(size, align_of::<T>(), how, T::ZERO_VALID.0) {
             Ok((raw, origin)) => {
                 // SAFETY: the elements are moved out bit for bit, the
                 // vector is told it holds none, and its whole buffer is
@@ -232,7 +269,7 @@ impl<T: Wipe> SecureBox<[T]> {
     }
 
     /// Clone the elements of `source` into protected memory.
-    pub(crate) fn from_slice(source: &[T], strict: bool) -> Result<Self, Error>
+    pub(crate) fn from_slice(source: &[T], how: How) -> Result<Self, Error>
     where
         T: Clone,
     {
@@ -259,7 +296,7 @@ impl<T: Wipe> SecureBox<[T]> {
         }
 
         let size = size_of_val(source);
-        let (raw, origin) = acquire(size, align_of::<T>(), strict, T::ZERO_VALID.0)?;
+        let (raw, origin) = acquire(size, align_of::<T>(), how, T::ZERO_VALID.0)?;
         let mut partial = Partial::<T> {
             raw,
             done: 0,
@@ -287,8 +324,8 @@ impl<T: Wipe> SecureBox<[T]> {
 
 impl SecureBox<[u8]> {
     /// `len` zero bytes in protected memory.
-    pub(crate) fn zeroed(len: usize, strict: bool) -> Result<Self, Error> {
-        let (raw, origin) = acquire(len, 1, strict, true)?;
+    pub(crate) fn zeroed(len: usize, how: How) -> Result<Self, Error> {
+        let (raw, origin) = acquire(len, 1, how, true)?;
         // SAFETY: the block has `len` bytes. Pool memory is already
         // zero, heap memory is not.
         unsafe { ptr::write_bytes(raw.as_ptr(), 0, len) };
@@ -321,8 +358,8 @@ impl SecureBox<[u8]> {
 impl SecureBox<str> {
     /// Move the text of `source` into protected memory and wipe the
     /// string's buffer.
-    pub(crate) fn from_string(source: String, strict: bool) -> Result<Self, Error> {
-        SecureBox::<[u8]>::from_vec(source.into_bytes(), strict).map(SecureBox::into_str_unchecked)
+    pub(crate) fn from_string(source: String, how: How) -> Result<Self, Error> {
+        SecureBox::<[u8]>::from_vec(source.into_bytes(), how).map(SecureBox::into_str_unchecked)
     }
 
     /// Reinterpret as bytes.
@@ -340,8 +377,8 @@ impl SecureBox<str> {
     }
 
     /// Copy `source` into protected memory.
-    pub(crate) fn from_str(source: &str, strict: bool) -> Result<Self, Error> {
-        SecureBox::<[u8]>::from_slice(source.as_bytes(), strict).map(SecureBox::into_str_unchecked)
+    pub(crate) fn from_str(source: &str, how: How) -> Result<Self, Error> {
+        SecureBox::<[u8]>::from_slice(source.as_bytes(), how).map(SecureBox::into_str_unchecked)
     }
 }
 
@@ -377,6 +414,35 @@ impl<T: ?Sized + Wipe> SecureBox<T> {
         {
             HEAP
         }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: ?Sized + Wipe> SecureBox<T> {
+    /// Change the access of the pages the value lives in.
+    ///
+    /// Works for a value stored with [`How::ALONE`], which has its pages
+    /// to itself; `false` for any other and where the system refuses. A
+    /// value with no bytes has no pages, and that counts as done.
+    ///
+    /// # Safety
+    ///
+    /// Until access is given back, the value must not be reached in a
+    /// way the new access forbids: not at all under
+    /// [`Access::None`](crate::sys::Access), and not written under
+    /// `Read`. That includes dropping the box.
+    pub(crate) unsafe fn set_access(&self, access: crate::sys::Access) -> bool {
+        // SAFETY: a `SecureBox` always points at a live value; taking
+        // its size reads the pointer's own length, not the value.
+        if unsafe { size_of_val::<T>(self.ptr.as_ref()) } == 0 {
+            return true;
+        }
+        if self.origin == 0 {
+            return false;
+        }
+        // SAFETY: the origin names the chunk this box's block came from
+        // and still owns; the caller vouches for how the value is used.
+        unsafe { pool::protect(self.origin - 1, access) }
     }
 }
 
@@ -448,13 +514,13 @@ mod tests {
 
     #[test]
     fn test_secure_box_new_holds_the_value() {
-        let boxed = SecureBox::new([7u8; 32], false).unwrap();
+        let boxed = SecureBox::new([7u8; 32], How::PLAIN).unwrap();
         assert_eq!(boxed.get(), &[7u8; 32]);
     }
 
     #[test]
     fn test_secure_box_drop_zeroes_the_block() {
-        let boxed = SecureBox::new([0xABu8; 48], false).unwrap();
+        let boxed = SecureBox::new([0xABu8; 48], How::PLAIN).unwrap();
         drop(boxed);
         let released = spy::take().unwrap();
         assert_eq!(released.len(), 48);
@@ -463,7 +529,7 @@ mod tests {
 
     #[test]
     fn test_secure_box_from_vec_moves_elements_and_keeps_order() {
-        let boxed = SecureBox::from_vec(vec![1u32, 2, 3, 4], false).unwrap();
+        let boxed = SecureBox::from_vec(vec![1u32, 2, 3, 4], How::PLAIN).unwrap();
         assert_eq!(boxed.get(), &[1, 2, 3, 4]);
         drop(boxed);
         assert!(spy::take().unwrap().iter().all(|&b| b == 0));
@@ -471,7 +537,8 @@ mod tests {
 
     #[test]
     fn test_secure_box_from_vec_runs_element_destructors_once() {
-        let boxed = SecureBox::from_vec(vec!["a".to_string(), "b".to_string()], false).unwrap();
+        let boxed =
+            SecureBox::from_vec(vec!["a".to_string(), "b".to_string()], How::PLAIN).unwrap();
         assert_eq!(boxed.get().len(), 2);
         assert_eq!(boxed.get()[1], "b");
     }
@@ -479,39 +546,39 @@ mod tests {
     #[test]
     fn test_secure_box_from_slice_clones() {
         let source = ["x".to_string(), "y".to_string()];
-        let boxed = SecureBox::from_slice(&source, false).unwrap();
+        let boxed = SecureBox::from_slice(&source, How::PLAIN).unwrap();
         assert_eq!(boxed.get(), &source);
     }
 
     #[test]
     fn test_secure_box_str_round_trip() {
-        let boxed = SecureBox::from_string("pässword".to_string(), false).unwrap();
+        let boxed = SecureBox::from_string("pässword".to_string(), How::PLAIN).unwrap();
         assert_eq!(boxed.get(), "pässword");
-        let copied = SecureBox::from_str("abc", false).unwrap();
+        let copied = SecureBox::from_str("abc", How::PLAIN).unwrap();
         assert_eq!(copied.get(), "abc");
     }
 
     #[test]
     fn test_secure_box_zero_sized_values_need_no_memory() {
-        let unit = SecureBox::new((), false).unwrap();
+        let unit = SecureBox::new((), How::PLAIN).unwrap();
         assert_eq!(unit.get(), &());
-        let empty = SecureBox::from_vec(Vec::<u64>::new(), false).unwrap();
+        let empty = SecureBox::from_vec(Vec::<u64>::new(), How::PLAIN).unwrap();
         assert_eq!(empty.get().len(), 0);
         // Strict succeeds for an empty value only where locking exists.
-        let strict = SecureBox::<[u8]>::zeroed(0, true);
+        let strict = SecureBox::<[u8]>::zeroed(0, How::STRICT);
         assert_eq!(strict.is_ok(), Protection::supported().locked);
         assert_eq!(unit.protection(), Protection::supported());
     }
 
     #[test]
     fn test_secure_box_zeroed_is_all_zero() {
-        let boxed = SecureBox::<[u8]>::zeroed(100, false).unwrap();
+        let boxed = SecureBox::<[u8]>::zeroed(100, How::PLAIN).unwrap();
         assert!(boxed.get().iter().all(|&b| b == 0));
     }
 
     #[test]
     fn test_secure_box_get_mut_writes_through() {
-        let mut boxed = SecureBox::new(5u64, false).unwrap();
+        let mut boxed = SecureBox::new(5u64, How::PLAIN).unwrap();
         *boxed.get_mut() = 9;
         assert_eq!(*boxed.get(), 9);
     }
@@ -525,14 +592,14 @@ mod tests {
                 self.0.wipe();
             }
         }
-        let boxed = SecureBox::new(Aligned([1; 64]), false).unwrap();
+        let boxed = SecureBox::new(Aligned([1; 64]), How::PLAIN).unwrap();
         assert_eq!(boxed.get() as *const Aligned as usize % 64, 0);
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn test_secure_box_large_value_gets_its_own_mapping() {
-        let big = SecureBox::<[u8]>::zeroed(100_000, false).unwrap();
+        let big = SecureBox::<[u8]>::zeroed(100_000, How::PLAIN).unwrap();
         if crate::Protection::supported().guard_pages {
             assert!(pool::chunk_count() > 0);
             assert!(big.protection().guard_pages);

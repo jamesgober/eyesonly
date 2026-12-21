@@ -100,6 +100,37 @@ and never committed). A linear overrun that starts in a neighbouring mapping fau
 reaches a secret, and an overrun that starts inside a secret's chunk faults when it leaves it.
 Secrets inside one chunk are next to each other with no guard between them.
 
+## Sealed secrets
+
+A `Sealed` secret has a mapping to itself, and between reads its pages have no access at all.
+
+| Platform | Sealed with | Locked in RAM while sealed |
+|---|---|---|
+| Linux, Android | `mprotect(PROT_NONE)` | yes |
+| macOS, iOS, tvOS, watchOS, visionOS | `mprotect(PROT_NONE)` | see below |
+| Windows | `VirtualProtect(PAGE_NOACCESS)` | no |
+| Anything else | not available: `Sealed::new` returns `Error::SealUnsupported` | |
+
+On Linux a lock belongs to the mapping, and changing what the pages may be used for leaves it in
+place. For Apple systems I have found no statement either way, so read `locked` in
+`Sealed::protection` there as "was locked when it was stored".
+
+On Windows, `PAGE_NOACCESS` takes a page out of the working set, which undoes `VirtualLock`, and
+a page with no access cannot be locked again. A sealed secret can therefore be written to the
+page file while it is sealed, and `Sealed::protection` reports `locked: false`. If keeping a key
+out of the page file matters more to you than keeping it unreadable between reads, use a `Secret`
+on Windows.
+
+Touching sealed memory outside a read ends the process: a `SIGSEGV` or `SIGBUS` on Unix, an
+access violation on Windows. `eyesonly` installs no handler for either.
+
+Each sealed secret takes at least one page plus its two guard pages of address space, and counts
+as a mapping of its own against the system's limits. That is fine for a handful of keys and a
+poor fit for thousands; small secrets in bulk belong in `Secret`, which shares pages.
+
+In a forked child a sealed secret of plain data reads as zeros, like any other secret, and the
+child can open, close and drop it.
+
 ## What a secret's type has to do with it
 
 The protections cover the bytes of the value itself. A `Secret<[u8; 32]>` or a `SecretString` is

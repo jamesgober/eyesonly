@@ -88,6 +88,18 @@ pub(crate) unsafe fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> bool {
 /// None; the signature matches the other backends.
 pub(crate) unsafe fn include_in_dumps(_ptr: *mut u8, _len: usize) {}
 
+/// The stand-in never takes a lock away.
+pub(crate) const SEAL_KEEPS_LOCK: bool = true;
+
+/// Pretends to change the access, so the code above it runs under Miri.
+///
+/// # Safety
+///
+/// None; the signature matches the other backends.
+pub(crate) unsafe fn protect(_ptr: *mut u8, _len: usize, _access: super::Access) -> bool {
+    true
+}
+
 /// Pretends to exclude.
 ///
 /// # Safety

@@ -9,6 +9,8 @@ description = "Benchmarks for eyesonly: this checkout, secrecy and a plain value
 eyesonly = { path = ".." }
 secrecy = "=0.10.3"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
 
 [[bench]]
 name = "perf"
@@ -16,6 +18,10 @@ harness = false
 
 [[bench]]
 name = "vault"
+harness = false
+
+[[bench]]
+name = "guarded"
 harness = false
 
 [profile.release]

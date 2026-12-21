@@ -25,7 +25,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::vec::Vec;
 
-use crate::sys::{self, Mapping};
+use super::How;
+use crate::sys::{self, Access, Mapping};
 use crate::{Error, Protection};
 
 /// The unit blocks are measured in, and the smallest block.
@@ -375,17 +376,19 @@ fn refusal() -> Error {
 pub(crate) fn alloc(
     size: usize,
     align: usize,
-    strict: bool,
+    how: How,
     zeroable: bool,
 ) -> Result<Option<Lease>, Error> {
     debug_assert!(size > 0);
+    let strict = how.strict;
     let page = sys::page_size();
     if align > page {
         return if strict { Err(refusal()) } else { Ok(None) };
     }
     with(|inner| {
-        // A large secret gets a mapping of its own.
-        if size > shared_len(page) / 4 {
+        // A large secret gets a mapping of its own, and so does one that
+        // asks for it.
+        if how.alone || size > shared_len(page) / 4 {
             let Some(data_len) = size.checked_next_multiple_of(page) else {
                 return if strict { Err(refusal()) } else { Ok(None) };
             };
@@ -503,6 +506,30 @@ pub(crate) unsafe fn free(chunk: u32, ptr: *mut u8, size: usize) {
             }
         }
     });
+}
+
+/// Change the access of the pages a block has to itself.
+///
+/// `false` if the block shares its chunk with others or the system
+/// refuses.
+///
+/// # Safety
+///
+/// `chunk` must be the chunk of a live block the caller owns, and
+/// nothing may be using the block in a way the new access forbids.
+pub(crate) unsafe fn protect(chunk: u32, access: Access) -> bool {
+    let map = with(|inner| match inner.chunks.get(chunk as usize) {
+        Some(Some(chunk)) if chunk.dedicated => Some(chunk.map),
+        _ => None,
+    });
+    // The system call is made outside the pool's lock. The chunk cannot
+    // go away meanwhile: only the block's owner releases it.
+    match map {
+        // SAFETY: the range is the data of a live mapping that holds
+        // this one block; the caller vouches for how it is used.
+        Some(map) => unsafe { sys::protect(map.data, map.data_len, access) },
+        None => false,
+    }
 }
 
 /// What the operating system did for the chunk a block lives in.

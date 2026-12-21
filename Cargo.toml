@@ -1,11 +1,11 @@
 [package]
 name = "eyesonly"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0 OR MIT"
 readme = "README.md"
-description = "Hold secrets in memory: redacted in logs, wiped on drop, page-locked, kept out of crash dumps and forked children, with a vault of named secrets. No required dependencies; close to drop-in for secrecy."
+description = "Hold secrets in memory: redacted in logs, wiped on drop, page-locked, kept out of crash dumps and forked children, optionally sealed or encrypted between reads, with a vault of named secrets. No required dependencies; close to drop-in for secrecy."
 keywords = ["secret", "secrecy", "zeroize", "mlock", "vault"]
 categories = ["cryptography", "memory-management", "no-std"]
 homepage = "https://github.com/jamesgober/eyesonly"
@@ -51,6 +51,14 @@ name = "zeroize"
 required-features = ["zeroize"]
 
 [[test]]
+name = "sealed"
+required-features = ["std"]
+
+[[test]]
+name = "encrypted"
+required-features = ["std"]
+
+[[test]]
 name = "vault"
 required-features = ["std"]
 
@@ -68,6 +76,10 @@ required-features = ["std"]
 
 [[example]]
 name = "vault"
+required-features = ["std"]
+
+[[example]]
+name = "sealed"
 required-features = ["std"]
 
 [lints.rust]

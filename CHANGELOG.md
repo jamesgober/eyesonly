@@ -11,6 +11,31 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+Two opt-in protections for single secrets: unreadable between reads, and encrypted between reads.
+
+### Added
+
+- `Sealed<T>`, with the aliases `SealedString` and `SealedBytes`: a secret in pages of its own
+  that have no access at all between reads. `with` and `with_mut` open the pages, run a closure
+  and close them again, also if the closure panics. Touching the memory at any other time stops
+  the process. Works on Linux, Android, Apple systems and Windows; elsewhere `Sealed::new`
+  returns `Error::SealUnsupported` and stores nothing. Needs `std`.
+- `Encrypted<C>` and the `Cipher` trait: secret bytes that are encrypted once when they are
+  stored and decrypted, into protected memory, only for the length of a read. The cipher is
+  yours to supply; the documentation shows ChaCha20-Poly1305. Needs `std`.
+- `CipherError`, and `Error::SealUnsupported`, `Error::SealFailed` and `Error::Cipher`.
+- `examples/sealed.rs`.
+
+### Notes
+
+- Both cost something on every read, which is why neither is the default: two system calls for
+  a sealed secret, one pass of the cipher for an encrypted one. The measurements are in
+  `docs/PERFORMANCE.md`.
+- On Windows a sealed secret is not locked in RAM while it is sealed, because a page with no
+  access cannot be. `Sealed::protection` reports it, and `docs/PLATFORM-NOTES.md` explains it.
+
 ## [0.2.0] - 2026-12-20
 
 The vault: named secrets with lifetimes, for many threads.
@@ -96,6 +121,7 @@ The first release: one secret value, held properly.
 - The names follow `secrecy` 0.10 so that most code moves over by changing the import. The
   README lists the differences.
 
-[Unreleased]: https://github.com/jamesgober/eyesonly/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/eyesonly/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jamesgober/eyesonly/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/eyesonly/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/eyesonly/releases/tag/v0.1.0

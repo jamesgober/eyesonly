@@ -28,6 +28,8 @@ report, a worker process inherits credentials it never needed. `eyesonly` closes
 | Written to a crash dump | The storage is left out of dumps on Linux, Android and Windows. |
 | Inherited by a forked child | Plain data is hidden from children on Linux, Android and Apple systems. |
 | Reached by a buffer overrun | Each mapping sits between pages that cannot be read or written. |
+| Read through a stray pointer | A `Sealed` secret's pages have no access between reads. Touching them stops the process. |
+| Read out of a partial copy of memory | An `Encrypted` secret is ciphertext except for the length of a read. |
 | Passed around a program | A `Vault` holds it by name; code asks for it where it is used. |
 | Kept after it is needed | Vault entries can be one-time, timed or scoped, and are wiped when they end. |
 | A master key read back out | A private vault entry can be matched against and derived from, never fetched. |
@@ -101,11 +103,12 @@ secrets in the same protected storage.
 ## Unsafe code
 
 The crate needs `unsafe` to place values in memory it manages and to call the operating system.
-It is kept in four places: the storage type (`src/mem`), the wiping primitives (`src/wipe.rs`),
-the system backends (`src/sys`) and the rule that lets vault readers run without a lock
+It is kept in four places: the storage type (`src/mem`, which includes opening and closing a
+sealed secret's pages in `src/mem/seal.rs`), the wiping primitives (`src/wipe.rs`), the system
+backends (`src/sys`) and the rule that lets vault readers run without a lock
 (`src/vault/gate.rs`, with one use of it in the vault's `Guard`). The container types above them
-are safe code. Every `unsafe`
-block has a comment giving the reason it is sound, and the build denies blocks without one.
+are safe code. Every `unsafe` block has a comment giving the reason it is sound, and the build
+denies blocks without one.
 
 How it is checked:
 
@@ -117,6 +120,9 @@ How it is checked:
   are intact, and that the child can go on making and dropping secrets.
 - Tests that fill and release the pool from many threads check that no two secrets overlap and
   that released memory is zero before it is reused.
+- The test for sealed secrets starts a child process that reads a sealed secret's memory outside
+  a read, and checks that the operating system stopped the child. A second child reads inside a
+  read and must finish normally, so a failure of the first is the seal and not the test.
 - The vault's read path is checked with the `loom` model checker (`loom/` in the repository),
   which runs the same source file the crate ships through every interleaving of readers and a
   remover it can reach: a reader never sees a value that has been taken away, and the value is

@@ -49,6 +49,15 @@ pub enum Error {
     Store,
     /// The vault has no store to save to or load from.
     NoStore,
+    /// A sealed secret was asked for, and this platform or build cannot
+    /// take access away from memory.
+    SealUnsupported,
+    /// The operating system refused to change the access of a sealed
+    /// secret's memory.
+    SealFailed,
+    /// The cipher failed: it could not encrypt the secret, or the
+    /// encrypted bytes no longer pass its check.
+    Cipher,
 }
 
 impl Error {
@@ -73,6 +82,9 @@ impl Error {
             Self::Kdf => "kdf",
             Self::Store => "store",
             Self::NoStore => "no_store",
+            Self::SealUnsupported => "seal_unsupported",
+            Self::SealFailed => "seal_failed",
+            Self::Cipher => "cipher",
         }
     }
 }
@@ -93,6 +105,9 @@ impl fmt::Display for Error {
             Self::Kdf => "the key derivation function failed",
             Self::Store => "the secret store failed",
             Self::NoStore => "the vault has no store",
+            Self::SealUnsupported => "sealing memory is not available on this platform or build",
+            Self::SealFailed => "the operating system refused to change the memory's access",
+            Self::Cipher => "the cipher failed",
         })
     }
 }
@@ -122,6 +137,9 @@ mod tests {
             Error::Kdf,
             Error::Store,
             Error::NoStore,
+            Error::SealUnsupported,
+            Error::SealFailed,
+            Error::Cipher,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!a.to_string().is_empty());

@@ -31,6 +31,17 @@ pub(crate) struct Mapping {
     pub(crate) data_len: usize,
 }
 
+/// What a range of pages may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Neither read nor written: any touch stops the process.
+    None,
+    /// Read only.
+    Read,
+    /// Read and written.
+    ReadWrite,
+}
+
 /// A handler for `pthread_atfork`.
 pub(crate) type ForkHandler = unsafe extern "C" fn();
 
@@ -89,5 +100,6 @@ mod imp;
 
 pub(crate) use imp::{
     exclude_from_dumps, exclude_from_fork, include_in_dumps, install_fork_handlers, lock,
-    map_guarded, page_size, remap_zeroed, unmap, REMAP_AFTER_FORK, SUPPORTED,
+    map_guarded, page_size, protect, remap_zeroed, unmap, REMAP_AFTER_FORK, SEAL_KEEPS_LOCK,
+    SUPPORTED,
 };

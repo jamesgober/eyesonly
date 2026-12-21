@@ -193,6 +193,28 @@ pub(crate) unsafe fn exclude_from_dumps(ptr: *mut u8, len: usize) -> bool {
 /// None; the signature matches the other backends.
 pub(crate) unsafe fn include_in_dumps(_ptr: *mut u8, _len: usize) {}
 
+/// Whether a locked page stays locked while it has no access. `mprotect`
+/// changes what a page may be used for and leaves the lock alone.
+pub(crate) const SEAL_KEEPS_LOCK: bool = true;
+
+/// Change what a range of pages may be used for.
+///
+/// # Safety
+///
+/// `[ptr, ptr + len)` must be whole pages of a mapping from
+/// [`map_guarded`], and nothing may be using the pages in a way the new
+/// access forbids.
+pub(crate) unsafe fn protect(ptr: *mut u8, len: usize, access: super::Access) -> bool {
+    let prot = match access {
+        super::Access::None => PROT_NONE,
+        super::Access::Read => PROT_READ,
+        super::Access::ReadWrite => PROT_READ | PROT_WRITE,
+    };
+    // SAFETY: whole pages of our own mapping; the caller vouches that
+    // nothing uses them against the new access.
+    unsafe { mprotect(ptr.cast(), len, prot) == 0 }
+}
+
 /// Keep the contents out of a forked child.
 ///
 /// Linux: `MADV_WIPEONFORK`, so the child sees zeros (kernel 4.14 and
