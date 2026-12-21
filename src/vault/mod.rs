@@ -38,9 +38,6 @@ type Map = HashMap<Arc<str>, Arc<Entry>>;
 const SLOTS: usize = 64;
 /// Independent maps the names are spread over.
 const SHARDS: usize = 16;
-/// How many times a lookup starts again because the entry it found was
-/// replaced under it, before it reports the name as not found.
-const RETRIES: usize = 16;
 
 fn view_str(stored: &Stored) -> &[u8] {
     stored
@@ -135,15 +132,6 @@ impl Shared {
             .cloned()
     }
 
-    /// The entry for `name`: the one this thread remembers if it is
-    /// still open, otherwise the one in the map.
-    fn find(&self, name: &str) -> Result<Arc<Entry>, Error> {
-        match cache::take(self.id(), spread(name), name) {
-            Some(entry) if entry.gate.is_open() => Ok(entry),
-            _ => self.lookup(name).ok_or(Error::NotFound),
-        }
-    }
-
     /// Hand an entry back to this thread's memory of names.
     fn remember(&self, entry: Arc<Entry>) {
         if entry.gate.is_open() {
@@ -151,38 +139,91 @@ impl Shared {
         }
     }
 
-    /// The entry that has taken the place of `entry` under its name.
-    fn successor(&self, entry: &Arc<Entry>) -> Option<Arc<Entry>> {
-        self.lookup(&entry.name)
-            .filter(|next| !Arc::ptr_eq(next, entry))
+    /// Look `name` up in the map and, before letting go of the map,
+    /// announce a reader of the entry found.
+    ///
+    /// Doing both under the map's read lock is what keeps a replaced
+    /// entry from ever looking like a missing one. A replacement puts
+    /// the new entry in the map, under the write lock, before it closes
+    /// the old one. So the entry found here cannot be closed by a
+    /// replacement until the lock is let go, and by then the reader is
+    /// announced and the value stays until it leaves. Looking up first
+    /// and announcing afterwards leaves a gap, and a writer that
+    /// replaces the entry in a loop can land in that gap as many times
+    /// in a row as a reader cares to retry.
+    ///
+    /// An entry that is in the map and already closed is on its way
+    /// out, by removal, expiry or use, and counts as not found.
+    fn admit(&self, name: &str) -> Result<(Arc<Entry>, Ticket), Error> {
+        let (entry, entered) = {
+            let map = self
+                .shard(name)
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = map.get(name).cloned().ok_or(Error::NotFound)?;
+            let entered = entry.gate.try_enter(&self.readers, hint());
+            (entry, entered)
+        };
+        // A value this reader ended up being the last out of is
+        // dropped here, after the lock, since dropping it runs code
+        // the vault does not know.
+        match entered {
+            Ok(ticket) => Ok((entry, ticket)),
+            Err(leftover) => {
+                drop(leftover);
+                Err(Error::NotFound)
+            }
+        }
     }
 
     /// Find `name` and run `attempt` on its entry, and return the entry
     /// with the result.
     ///
-    /// If the entry is replaced while this is under way, `attempt` sees
-    /// it as gone; it is then run again on the new entry, so a reader
-    /// never finds a gap between an old value and a new one.
+    /// `attempt` is given a place that may hold a ticket: this reader,
+    /// already announced. It uses that one in preference to announcing
+    /// itself again, and whatever it leaves there is handed back.
+    ///
+    /// The entry this thread remembers for the name is tried first,
+    /// with no lock and no ticket. If it turns out to be gone, `attempt`
+    /// is run once more on what the map holds, see
+    /// [`admit`](Self::admit).
     fn resolve<R>(
         &self,
         name: &str,
-        mut attempt: impl FnMut(&Arc<Entry>) -> Result<R, Error>,
+        mut attempt: impl FnMut(&Arc<Entry>, &mut Option<Ticket>) -> Result<R, Error>,
     ) -> Result<(R, Arc<Entry>), Error> {
-        let mut entry = self.find(name)?;
-        for _ in 0..RETRIES {
-            match self.check_deadline(&entry).and_then(|()| attempt(&entry)) {
-                Ok(value) => return Ok((value, entry)),
-                Err(Error::NotFound) => match self.successor(&entry) {
-                    Some(next) => entry = next,
-                    None => return Err(Error::NotFound),
-                },
-                Err(error) => {
-                    self.remember(entry);
-                    return Err(error);
+        if let Some(entry) = cache::take(self.id(), spread(name), name) {
+            if entry.gate.is_open() {
+                let tried = self
+                    .check_deadline(&entry)
+                    .and_then(|()| attempt(&entry, &mut None));
+                match tried {
+                    Ok(value) => return Ok((value, entry)),
+                    // Closed or used up since it was remembered. The
+                    // map knows what the name holds now.
+                    Err(Error::NotFound) => {}
+                    Err(error) => {
+                        self.remember(entry);
+                        return Err(error);
+                    }
                 }
             }
         }
-        Err(Error::NotFound)
+        let (entry, ticket) = self.admit(name)?;
+        let mut pin = Some(ticket);
+        let tried = self
+            .check_deadline(&entry)
+            .and_then(|()| attempt(&entry, &mut pin));
+        if let Some(ticket) = pin {
+            entry.gate.leave(&self.readers, ticket);
+        }
+        match tried {
+            Ok(value) => Ok((value, entry)),
+            Err(error) => {
+                self.remember(entry);
+                Err(error)
+            }
+        }
     }
 
     /// As [`resolve`](Self::resolve), for callers that do not keep the
@@ -190,16 +231,11 @@ impl Shared {
     fn by_name<R>(
         &self,
         name: &str,
-        attempt: impl FnMut(&Arc<Entry>) -> Result<R, Error>,
+        attempt: impl FnMut(&Arc<Entry>, &mut Option<Ticket>) -> Result<R, Error>,
     ) -> Result<R, Error> {
         let (value, entry) = self.resolve(name, attempt)?;
         self.remember(entry);
         Ok(value)
-    }
-
-    /// The entry for `name`, if it is there and its time is not up.
-    fn live(&self, name: &str) -> Result<Arc<Entry>, Error> {
-        self.resolve(name, |_| Ok(())).map(|((), entry)| entry)
     }
 
     /// Take `entry` out of its map, unless the name already holds a
@@ -241,16 +277,39 @@ impl Shared {
         Err(Error::Expired)
     }
 
+    /// Run `f` on the stored value, as the reader `pin` announced if
+    /// there is one, or as a new one.
+    fn peek<R>(
+        &self,
+        entry: &Entry,
+        pin: &mut Option<Ticket>,
+        f: impl FnOnce(&Stored) -> R,
+    ) -> Result<R, Error> {
+        let ticket = match pin.take() {
+            Some(ticket) => ticket,
+            None => entry
+                .gate
+                .enter(&self.readers, hint())
+                .ok_or(Error::NotFound)?,
+        };
+        Ok(entry.gate.read_with(&self.readers, ticket, f))
+    }
+
     /// Run `f` on the stored value. A one-time entry is used up by this.
-    fn use_stored<R>(&self, entry: &Arc<Entry>, f: impl FnOnce(&Stored) -> R) -> Result<R, Error> {
+    fn use_stored<R>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+        f: impl FnOnce(&Stored) -> R,
+    ) -> Result<R, Error> {
         if entry.once && entry.used.swap(true, Ordering::SeqCst) {
             return Err(Error::NotFound);
         }
-        let result = entry.gate.read(&self.readers, hint(), f);
+        let result = self.peek(entry, pin, f);
         if entry.once {
             let _ = self.retire(entry);
         }
-        result.ok_or(Error::NotFound)
+        result
     }
 
     /// Whether the entry may be fetched as a `T`.
@@ -266,13 +325,18 @@ impl Shared {
 
     /// Read the entry as a `T`. `f` is left in place if the entry turns
     /// out to be gone, so the caller can try another entry with it.
-    fn read<T, R, F>(&self, entry: &Arc<Entry>, f: &mut Option<F>) -> Result<R, Error>
+    fn read<T, R, F>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+        f: &mut Option<F>,
+    ) -> Result<R, Error>
     where
         T: ?Sized + Wipe + 'static,
         F: FnOnce(&T) -> R,
     {
         Self::check_fetch::<T>(entry)?;
-        let result = self.use_stored(entry, |stored| {
+        let result = self.use_stored(entry, pin, |stored| {
             let secret = stored.downcast_ref::<Secret<T>>()?;
             let f = f.take()?;
             Some(f(secret.expose_secret()))
@@ -283,15 +347,22 @@ impl Shared {
     }
 
     /// Keep the entry's secret readable for a guard.
-    fn hold<T: ?Sized + 'static>(&self, entry: &Arc<Entry>) -> Result<Hold, Error> {
+    fn hold<T: ?Sized + 'static>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+    ) -> Result<Hold, Error> {
         Self::check_fetch::<T>(entry)?;
         let hold = if entry.once {
-            Hold::Owned(self.take_stored(entry)?)
+            Hold::Owned(self.take_stored(entry, pin)?)
         } else {
-            let ticket = entry
-                .gate
-                .enter(&self.readers, hint())
-                .ok_or(Error::NotFound)?;
+            let ticket = match pin.take() {
+                Some(ticket) => ticket,
+                None => entry
+                    .gate
+                    .enter(&self.readers, hint())
+                    .ok_or(Error::NotFound)?,
+            };
             Hold::Ticket(Some(ticket))
         };
         self.emit(EventKind::Read, &entry.name);
@@ -299,12 +370,22 @@ impl Shared {
     }
 
     /// Move the stored value out of the vault.
-    fn take_stored(&self, entry: &Arc<Entry>) -> Result<Stored, Error> {
+    fn take_stored(&self, entry: &Arc<Entry>, pin: &mut Option<Ticket>) -> Result<Stored, Error> {
         if entry.once && entry.used.swap(true, Ordering::SeqCst) {
             return Err(Error::NotFound);
         }
-        let open = entry.gate.is_open();
-        let taken = entry.gate.take(&self.readers);
+        let (taken, open) = match pin.take() {
+            // Already inside as a reader: close the entry behind it and
+            // leave with the value, unless someone else is inside too.
+            Some(ticket) => {
+                let _ = entry.gate.close(&self.readers);
+                (entry.gate.leave_taking(&self.readers, ticket), true)
+            }
+            None => {
+                let open = entry.gate.is_open();
+                (entry.gate.take(&self.readers), open)
+            }
+        };
         self.unlink(entry);
         match taken {
             Some(stored) => Ok(stored),
@@ -530,7 +611,7 @@ impl Vault {
     {
         let shared = &*self.shared;
         let mut f = Some(f);
-        shared.by_name(name, |entry| shared.read(entry, &mut f))
+        shared.by_name(name, |entry, pin| shared.read(entry, pin, &mut f))
     }
 
     /// Borrow a secret for as long as the returned [`Guard`] lives.
@@ -557,7 +638,7 @@ impl Vault {
         T: ?Sized + Wipe + 'static,
     {
         let shared = &*self.shared;
-        let (hold, entry) = shared.resolve(name, |entry| shared.hold::<T>(entry))?;
+        let (hold, entry) = shared.resolve(name, |entry, pin| shared.hold::<T>(entry, pin))?;
         Ok(Guard {
             shared,
             entry: Held::Found(Some(entry)),
@@ -589,9 +670,9 @@ impl Vault {
         T: ?Sized + Wipe + 'static,
     {
         let shared = &*self.shared;
-        let stored = shared.by_name(name, |entry| {
+        let stored = shared.by_name(name, |entry, pin| {
             Shared::check_fetch::<T>(entry)?;
-            shared.take_stored(entry)
+            shared.take_stored(entry, pin)
         })?;
         let secret = stored
             .downcast::<Secret<T>>()
@@ -625,7 +706,7 @@ impl Vault {
     {
         let ((), entry) = self
             .shared
-            .resolve(name, |entry| Shared::check_fetch::<T>(entry))?;
+            .resolve(name, |entry, _| Shared::check_fetch::<T>(entry))?;
         Ok(Handle {
             shared: Arc::clone(&self.shared),
             entry,
@@ -660,14 +741,9 @@ impl Vault {
     pub fn matches(&self, name: &str, candidate: impl AsRef<[u8]>) -> Result<bool, Error> {
         let shared = &*self.shared;
         let candidate = candidate.as_ref();
-        shared.by_name(name, |entry| {
+        shared.by_name(name, |entry, pin| {
             let view = entry.view.ok_or(Error::NotBytes)?;
-            let equal = entry
-                .gate
-                .read(&shared.readers, hint(), |stored| {
-                    ct_eq(view(stored), candidate)
-                })
-                .ok_or(Error::NotFound)?;
+            let equal = shared.peek(entry, pin, |stored| ct_eq(view(stored), candidate))?;
             if !equal {
                 shared.emit(EventKind::MatchFailed, name);
                 return Ok(false);
@@ -764,8 +840,7 @@ impl Vault {
     /// ```
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        let open = |entry: &Arc<Entry>| entry.gate.is_open().then_some(()).ok_or(Error::NotFound);
-        self.shared.by_name(name, open).is_ok()
+        self.shared.by_name(name, |_, _| Ok(())).is_ok()
     }
 
     /// How many entries the vault holds. Entries whose time is up count
@@ -1062,57 +1137,56 @@ impl EntryBuilder<'_> {
         kdf: &dyn Kdf,
     ) -> Result<(), Error> {
         let shared = &self.vault.shared;
-        let mut sources = Vec::with_capacity(from.len());
-        for name in from {
-            let entry = shared.live(name)?;
-            let view = entry.view.ok_or(Error::NotBytes)?;
-            sources.push((entry, view));
-        }
         let mut key = SecretBytes::zeroed(len);
         let out = key.expose_secret_mut();
-        match sources.as_slice() {
+        let mut sources = Vec::with_capacity(from.len());
+        match from {
             [] => return Err(Error::NotFound),
-            [(entry, view)] => entry
-                .gate
-                .read(&shared.readers, hint(), |stored| {
-                    kdf.derive(view(stored), label, out)
-                })
-                .ok_or(Error::NotFound)?
-                .map_err(|_| Error::Kdf)?,
+            // One source is read where it lies.
+            [name] => {
+                let (derived, entry) = shared.resolve(name, |entry, pin| {
+                    let view = entry.view.ok_or(Error::NotBytes)?;
+                    shared.peek(entry, pin, |stored| {
+                        kdf.derive(view(stored), label, &mut *out)
+                    })
+                })?;
+                derived.map_err(|_| Error::Kdf)?;
+                sources.push(entry);
+            }
+            // Several are joined first, each behind its length, so that
+            // no two sets of sources give the same input. The copies
+            // and the joined input are secrets themselves.
             many => {
+                let mut parts = Vec::with_capacity(many.len());
                 let mut total = 0usize;
-                for (entry, view) in many {
-                    let part = entry
-                        .gate
-                        .read(&shared.readers, hint(), |stored| view(stored).len())
-                        .ok_or(Error::NotFound)?;
-                    total = total.saturating_add(part).saturating_add(8);
+                for name in many {
+                    let (part, entry) = shared.resolve(name, |entry, pin| {
+                        let view = entry.view.ok_or(Error::NotBytes)?;
+                        shared.peek(entry, pin, |stored| SecretBytes::from(view(stored)))
+                    })?;
+                    total = total
+                        .saturating_add(part.expose_secret().len())
+                        .saturating_add(8);
+                    parts.push(part);
+                    sources.push(entry);
                 }
-                // The joined input is itself a secret.
                 let mut joined = SecretBytes::zeroed(total);
-                let mut at = 0usize;
-                for (entry, view) in many {
-                    let buffer = joined.expose_secret_mut();
-                    let start = at;
-                    at = entry
-                        .gate
-                        .read(&shared.readers, hint(), |stored| {
-                            let part = view(stored);
-                            let end = start + 8 + part.len();
-                            let room = buffer.get_mut(start..end)?;
-                            room[..8].copy_from_slice(&(part.len() as u64).to_be_bytes());
-                            room[8..].copy_from_slice(part);
-                            Some(end)
-                        })
-                        .flatten()
-                        .ok_or(Error::NotFound)?;
+                let mut rest = joined.expose_secret_mut();
+                for part in &parts {
+                    let part = part.expose_secret();
+                    let (length, after) = rest.split_at_mut(8);
+                    let (body, after) = after.split_at_mut(part.len());
+                    length.copy_from_slice(&(part.len() as u64).to_be_bytes());
+                    body.copy_from_slice(part);
+                    rest = after;
                 }
+                drop(parts);
                 kdf.derive(joined.expose_secret(), label, out)
                     .map_err(|_| Error::Kdf)?;
             }
         }
         // A one-time source is used up by the derivation.
-        for (entry, _) in &sources {
+        for entry in &sources {
             if entry.once {
                 if entry.used.swap(true, Ordering::SeqCst) {
                     return Err(Error::NotFound);
@@ -1319,7 +1393,7 @@ impl<T: ?Sized + Wipe + 'static> Handle<T> {
     #[inline]
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Error> {
         self.shared.check_deadline(&self.entry)?;
-        self.shared.read(&self.entry, &mut Some(f))
+        self.shared.read(&self.entry, &mut None, &mut Some(f))
     }
 
     /// Borrow the secret for as long as the returned [`Guard`] lives.
@@ -1330,7 +1404,7 @@ impl<T: ?Sized + Wipe + 'static> Handle<T> {
     pub fn get(&self) -> Result<Guard<'_, T>, Error> {
         let shared = &*self.shared;
         shared.check_deadline(&self.entry)?;
-        let hold = shared.hold::<T>(&self.entry)?;
+        let hold = shared.hold::<T>(&self.entry, &mut None)?;
         Ok(Guard {
             shared,
             entry: Held::Lent(&self.entry),

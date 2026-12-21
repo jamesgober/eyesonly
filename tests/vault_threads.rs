@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use eyesonly::{ExposeSecret, Secret, SecretBytes, SecretString, Vault, Wipe};
+use eyesonly::{Error, ExposeSecret, Secret, SecretBytes, SecretString, Vault, Wipe};
 
 /// Less work under Miri, which runs these tests many times slower.
 fn scaled(count: usize) -> usize {
@@ -63,19 +63,35 @@ fn test_readers_by_name_while_the_entry_is_replaced() {
     vault.insert("k", Canary::new(&wipes, 1)).unwrap();
     let rounds = scaled(20_000);
     let stop = Arc::new(AtomicBool::new(false));
+    // More readers than processors, so that readers lose the processor
+    // between finding the entry and reading it.
+    let count = if cfg!(miri) {
+        6
+    } else {
+        thread::available_parallelism()
+            .map_or(8, |n| 2 * n.get())
+            .clamp(6, 48)
+    };
+    let reading = Arc::new(AtomicUsize::new(0));
 
-    let readers: Vec<_> = (0..6)
+    let readers: Vec<_> = (0..count)
         .map(|_| {
             let vault = vault.clone();
             let stop = Arc::clone(&stop);
+            let reading = Arc::clone(&reading);
             thread::spawn(move || {
                 let mut reads = 0usize;
                 while !stop.load(Ordering::Relaxed) {
                     // A replaced entry is never seen as missing.
-                    assert_ne!(vault.with("k", Canary::check), Ok(0));
-                    assert!(vault.matches("k", [1u8]).is_err());
+                    assert_ne!(vault.with("k", Canary::check).unwrap(), 0);
+                    assert_eq!(vault.matches("k", [1u8]), Err(Error::NotBytes));
                     let guard = vault.get::<Canary>("k").unwrap();
                     assert_ne!(guard.expose_secret().check(), 0);
+                    drop(guard);
+                    assert!(vault.contains("k"));
+                    if reads == 0 {
+                        let _ = reading.fetch_add(1, Ordering::SeqCst);
+                    }
                     reads += 1;
                 }
                 reads
@@ -83,6 +99,11 @@ fn test_readers_by_name_while_the_entry_is_replaced() {
         })
         .collect();
 
+    // Replacing starts once every reader is under way, however long the
+    // machine takes to get them going.
+    while reading.load(Ordering::SeqCst) < count {
+        thread::yield_now();
+    }
     for round in 0..rounds {
         let fill = (round % 250) as u8 + 1;
         vault

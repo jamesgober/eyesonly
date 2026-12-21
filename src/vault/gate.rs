@@ -81,10 +81,15 @@ impl Readers {
     }
 }
 
-/// Proof that a reader announced itself: the slot it holds, or `None` if
-/// it is counted in the gate's own counter.
+/// Proof that a reader announced itself at one gate.
 #[derive(Debug)]
-pub(crate) struct Ticket(Option<usize>);
+pub(crate) struct Ticket {
+    /// The slot the reader holds, or `None` if it is counted in the
+    /// gate's own counter.
+    slot: Option<usize>,
+    /// The gate it was issued by.
+    gate: usize,
+}
 
 /// One value that can be read by many and removed by one.
 pub(crate) struct Gate<V> {
@@ -128,18 +133,24 @@ impl<V> Gate<V> {
     /// A ticket must be handed back with [`leave`](Self::leave), with
     /// the same `readers`.
     pub(crate) fn enter(&self, readers: &Readers, hint: usize) -> Option<Ticket> {
-        let ticket = match readers.claim(self.address(), hint) {
-            Some(index) => Ticket(Some(index)),
-            None => {
-                let _ = self.crowd.fetch_add(1, Ordering::SeqCst);
-                Ticket(None)
-            }
-        };
+        self.try_enter(readers, hint).ok()
+    }
+
+    /// As [`enter`](Self::enter), but drops nothing: if the gate is
+    /// closed and this caller turns out to be the one that takes the
+    /// value out, the value is returned for the caller to drop when it
+    /// suits, for instance once a lock has been let go.
+    pub(crate) fn try_enter(&self, readers: &Readers, hint: usize) -> Result<Ticket, Option<V>> {
+        let gate = self.address();
+        let slot = readers.claim(gate, hint);
+        if slot.is_none() {
+            let _ = self.crowd.fetch_add(1, Ordering::SeqCst);
+        }
+        let ticket = Ticket { slot, gate };
         if self.state.load(Ordering::SeqCst) == OPEN {
-            Some(ticket)
+            Ok(ticket)
         } else {
-            self.leave(readers, ticket);
-            None
+            Err(self.leave_taking(readers, ticket))
         }
     }
 
@@ -165,14 +176,23 @@ impl<V> Gate<V> {
     /// Hand a ticket back. If the gate was closed meanwhile and this was
     /// the last reader, the value is dropped here.
     pub(crate) fn leave(&self, readers: &Readers, ticket: Ticket) {
-        match ticket.0 {
+        drop(self.leave_taking(readers, ticket));
+    }
+
+    /// Hand a ticket back. If the gate was closed meanwhile and this was
+    /// the last reader, the value comes back to the caller.
+    pub(crate) fn leave_taking(&self, readers: &Readers, ticket: Ticket) -> Option<V> {
+        self.own(&ticket);
+        match ticket.slot {
             Some(index) => readers.slots[index].0.store(0, Ordering::SeqCst),
             None => {
                 let _ = self.crowd.fetch_sub(1, Ordering::SeqCst);
             }
         }
         if self.state.load(Ordering::SeqCst) == CLOSED {
-            drop(self.finish(readers));
+            self.finish(readers)
+        } else {
+            None
         }
     }
 
@@ -183,6 +203,18 @@ impl<V> Gate<V> {
         hint: usize,
         f: impl FnOnce(&V) -> R,
     ) -> Option<R> {
+        let ticket = self.enter(readers, hint)?;
+        Some(self.read_with(readers, ticket, f))
+    }
+
+    /// Read the value as the reader `ticket` announced, and hand the
+    /// ticket back. The ticket must be one from this gate and `readers`.
+    pub(crate) fn read_with<R>(
+        &self,
+        readers: &Readers,
+        ticket: Ticket,
+        f: impl FnOnce(&V) -> R,
+    ) -> R {
         /// Hands the ticket back even if `f` panics.
         struct Inside<'a, V> {
             gate: &'a Gate<V>,
@@ -197,7 +229,7 @@ impl<V> Gate<V> {
             }
         }
 
-        let ticket = self.enter(readers, hint)?;
+        self.own(&ticket);
         let inside = Inside {
             gate: self,
             readers,
@@ -213,7 +245,7 @@ impl<V> Gate<V> {
             }
         });
         drop(inside);
-        Some(result)
+        result
     }
 
     /// Close the gate. The value is dropped now if no reader is inside,
@@ -242,6 +274,14 @@ impl<V> Gate<V> {
         self.finish(readers)
     }
 
+    /// Stop if `ticket` was issued by another gate. Reading or leaving
+    /// on the strength of it would break the rule this file keeps.
+    fn own(&self, ticket: &Ticket) {
+        if ticket.gate != self.address() {
+            foreign_ticket();
+        }
+    }
+
     /// Take the value out of a closed gate if no reader is inside.
     fn finish(&self, readers: &Readers) -> Option<V> {
         if self.crowd.load(Ordering::SeqCst) != 0 || readers.any(self.address()) {
@@ -265,6 +305,16 @@ fn unreachable_empty() -> ! {
     #[allow(clippy::panic)]
     {
         panic!("eyesonly: a vault entry was emptied while it was being read")
+    }
+}
+
+/// A ticket was presented at a gate that did not issue it.
+#[cold]
+#[inline(never)]
+fn foreign_ticket() -> ! {
+    #[allow(clippy::panic)]
+    {
+        panic!("eyesonly: a vault ticket was used at the wrong entry")
     }
 }
 
@@ -359,7 +409,10 @@ mod tests {
             .collect();
         assert_eq!(tickets.len(), 5);
         assert_eq!(
-            tickets.iter().filter(|ticket| ticket.0.is_some()).count(),
+            tickets
+                .iter()
+                .filter(|ticket| ticket.slot.is_some())
+                .count(),
             1
         );
         assert!(gate.close(&readers));

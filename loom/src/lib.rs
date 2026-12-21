@@ -265,6 +265,88 @@ mod model {
         });
     }
 
+    /// What `Vault::take` does once it has been admitted as a reader:
+    /// close the gate behind itself and leave with the value.
+    fn take_from_inside(world: &World, hint: usize) -> Option<usize> {
+        let ticket = world.gate.enter(&world.readers, hint)?;
+        let _ = world.gate.close(&world.readers);
+        world
+            .gate
+            .leave_taking(&world.readers, ticket)
+            .map(|value| value.number)
+    }
+
+    #[test]
+    fn two_takers_from_inside() {
+        check(|| {
+            let world = world(2);
+            let other = {
+                let world = Arc::clone(&world);
+                thread::spawn(move || take_from_inside(&world, 0))
+            };
+            let here = take_from_inside(&world, 1);
+            let there = other.join().unwrap();
+            // The value went to at most one of them, whole, and was
+            // dropped exactly once by the time both are done.
+            assert!(here.is_none() || there.is_none());
+            for taken in [here, there].into_iter().flatten() {
+                assert_eq!(taken, 7);
+            }
+            assert_eq!(world.drops.load(Ordering::SeqCst), 1);
+            assert!(!world.gate.is_open());
+        });
+    }
+
+    #[test]
+    fn taker_from_inside_and_a_reader() {
+        check(|| {
+            let world = world(2);
+            let reader = {
+                let world = Arc::clone(&world);
+                thread::spawn(move || read(&world, 0))
+            };
+            let taken = take_from_inside(&world, 1);
+            let _ = reader.join().unwrap();
+            // Admitted before anything closed the gate, so the take
+            // itself cannot find it closed.
+            if let Some(number) = taken {
+                assert_eq!(number, 7);
+            }
+            assert_eq!(world.drops.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn late_entry_is_handed_the_leftover() {
+        check(|| {
+            let world = world(2);
+            let closer = {
+                let world = Arc::clone(&world);
+                thread::spawn(move || world.gate.close(&world.readers))
+            };
+            match world.gate.try_enter(&world.readers, 0) {
+                Ok(ticket) => {
+                    let number = world
+                        .gate
+                        .read_with(&world.readers, ticket, |value| value.number);
+                    assert_eq!(number, 7);
+                    assert!(closer.join().unwrap());
+                }
+                // Too late. If this caller was the last one out, the
+                // value is its to drop, and has not been dropped yet.
+                Err(leftover) => {
+                    assert!(closer.join().unwrap());
+                    if let Some(value) = &leftover {
+                        assert_eq!(value.number, 7);
+                        assert_eq!(world.drops.load(Ordering::SeqCst), 0);
+                    }
+                    drop(leftover);
+                }
+            }
+            assert_eq!(world.drops.load(Ordering::SeqCst), 1);
+        });
+    }
+
     #[test]
     fn readers_of_two_gates_share_the_table() {
         check(|| {
