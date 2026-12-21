@@ -22,6 +22,33 @@ pub enum Error {
     /// The bytes are not valid UTF-8, so they cannot become a
     /// [`SecretString`](crate::SecretString).
     InvalidUtf8,
+    /// The vault has no usable entry of that name: it was never added,
+    /// has been removed or replaced, or was a one-time entry that has
+    /// been used.
+    NotFound,
+    /// The vault already has an entry of that name. Remove it first, or
+    /// ask for the entry to be replaced.
+    AlreadyExists,
+    /// The entry's time ran out.
+    Expired,
+    /// The entry is private: it can be matched against and derived
+    /// from, never fetched.
+    Private,
+    /// The entry holds a secret of another type than the one asked for.
+    WrongType,
+    /// The operation needs text or bytes, and the entry holds something
+    /// else. Store keys as [`SecretBytes`](crate::SecretBytes) to match
+    /// against them, derive from them or save them.
+    NotBytes,
+    /// The secret could not be moved out of the vault because another
+    /// thread was reading it. The entry has been removed all the same.
+    InUse,
+    /// The key derivation function failed.
+    Kdf,
+    /// The secret store failed.
+    Store,
+    /// The vault has no store to save to or load from.
+    NoStore,
 }
 
 impl Error {
@@ -36,6 +63,16 @@ impl Error {
             Self::LockUnsupported => "lock_unsupported",
             Self::LockRefused => "lock_refused",
             Self::InvalidUtf8 => "invalid_utf8",
+            Self::NotFound => "not_found",
+            Self::AlreadyExists => "already_exists",
+            Self::Expired => "expired",
+            Self::Private => "private",
+            Self::WrongType => "wrong_type",
+            Self::NotBytes => "not_bytes",
+            Self::InUse => "in_use",
+            Self::Kdf => "kdf",
+            Self::Store => "store",
+            Self::NoStore => "no_store",
         }
     }
 }
@@ -46,6 +83,16 @@ impl fmt::Display for Error {
             Self::LockUnsupported => "memory locking is not available on this platform or build",
             Self::LockRefused => "the operating system refused to lock the memory",
             Self::InvalidUtf8 => "the secret bytes are not valid UTF-8",
+            Self::NotFound => "the vault has no usable entry of that name",
+            Self::AlreadyExists => "the vault already has an entry of that name",
+            Self::Expired => "the entry's time ran out",
+            Self::Private => "the entry is private and cannot be fetched",
+            Self::WrongType => "the entry holds a secret of another type",
+            Self::NotBytes => "the entry does not hold text or bytes",
+            Self::InUse => "the secret was being read and could not be moved out",
+            Self::Kdf => "the key derivation function failed",
+            Self::Store => "the secret store failed",
+            Self::NoStore => "the vault has no store",
         })
     }
 }
@@ -65,6 +112,16 @@ mod tests {
             Error::LockUnsupported,
             Error::LockRefused,
             Error::InvalidUtf8,
+            Error::NotFound,
+            Error::AlreadyExists,
+            Error::Expired,
+            Error::Private,
+            Error::WrongType,
+            Error::NotBytes,
+            Error::InUse,
+            Error::Kdf,
+            Error::Store,
+            Error::NoStore,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!a.to_string().is_empty());

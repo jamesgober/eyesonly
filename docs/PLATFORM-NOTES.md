@@ -107,6 +107,19 @@ covered completely. A `Secret<String>`, or a struct with a `Vec` in it, has its 
 in protected memory and its contents on the ordinary heap: wiped on drop through `Wipe`, but not
 locked or left out of dumps. Use `SecretString` and `SecretSlice` for text and sequences.
 
+## The vault
+
+The vault needs the `std` feature and works wherever `std` does. Its entries are ordinary secrets,
+so everything above applies to them unchanged, and a strict vault refuses a secret on exactly the
+platforms where `Secret::strict` would.
+
+Timed entries read a monotonic clock: `std::time::Instant`, which is `CLOCK_MONOTONIC` on Linux
+and Android, `mach_absolute_time` or its equivalent on Apple systems, and the performance counter
+on Windows. On Linux that clock does not advance while the machine is suspended, so a suspended
+machine's entries last that much longer. `wasm32-unknown-unknown` has no clock at all, and
+`Instant::now` panics there: give the vault a `Clock` of your own before using timed entries on
+that target. A vault with no timed entries never reads the clock.
+
 ## WebAssembly, iOS, Android
 
 - **WebAssembly** (`wasm32-unknown-unknown`, WASI): builds and works. No operating-system

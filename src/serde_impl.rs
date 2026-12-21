@@ -77,7 +77,7 @@ impl<'de> Deserialize<'de> for Secret<str> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Text;
 
-        impl<'de> Visitor<'de> for Text {
+        impl Visitor<'_> for Text {
             type Value = Secret<str>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

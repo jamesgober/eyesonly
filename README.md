@@ -34,6 +34,10 @@
 </p>
 
 <p>
+    A <code>Vault</code> keeps secrets by name for the whole program: entries that are used once, expire, live for a scope or are saved through a storage trait, private entries that can be matched against and derived from but never fetched, and reads that do not slow down as threads are added.
+</p>
+
+<p>
     The names follow <a href="https://crates.io/crates/secrecy"><code>secrecy</code></a>, so most code moves over by changing the import. It builds on Rust 1.75 and newer, on Linux, macOS, Windows, iOS, Android and WebAssembly, and without <code>std</code>.
 </p>
 
@@ -98,6 +102,82 @@ match SecretString::strict("s3cr3t") {
 }
 ```
 
+## The vault
+
+A `Vault` keeps secrets by name, so the rest of a program asks for "the database password" and
+does not carry it around. Every entry is a `Secret`, with everything above, plus a lifetime.
+
+```rust
+use std::time::Duration;
+use eyesonly::{ExposeSecret, SecretBytes, SecretString, Vault};
+
+fn main() -> Result<(), eyesonly::Error> {
+    let vault = Vault::new();
+
+    // Lives until it is removed.
+    vault.insert("db.password", SecretString::from("hunter2"))?;
+
+    // Gone after its first use, or after ten minutes, whichever comes first.
+    vault
+        .entry("reset.code")
+        .once()
+        .expires_in(Duration::from_secs(600))
+        .insert(SecretString::from("481516"))?;
+
+    // Never fetched: it can only be matched against and derived from.
+    vault.entry("master.key").private().insert(SecretBytes::from(vec![0x42; 32]))?;
+
+    // Use a secret in place...
+    let length = vault.with("db.password", |password: &str| password.len())?;
+    assert_eq!(length, 7);
+
+    // ...or borrow it for a while.
+    let password = vault.get::<str>("db.password")?;
+    assert_eq!(password.expose_secret(), "hunter2");
+    drop(password);
+
+    // Check a presented code without reading the stored one. A match uses it up.
+    assert!(vault.matches("reset.code", "481516")?);
+    assert!(vault.matches("reset.code", "481516").is_err());
+
+    // A private entry cannot be read back.
+    assert!(vault.with("master.key", |key: &[u8]| key.len()).is_err());
+    Ok(())
+}
+```
+
+| Lifetime | How | Ends |
+|---|---|---|
+| Process | `insert` | when it is removed, or with the vault |
+| One-time | `entry(name).once()` | at its first read, take or successful match |
+| Timed | `entry(name).expires_in(duration)` | when the time is up, on a monotonic clock |
+| Scoped | `scoped(name, secret)` | when the value it returns is dropped |
+| Saved | `entry(name).saved()` | as above; the bytes also go to the `Store` you supply |
+
+**Derived keys.** Keep one master key private and derive a named key for each purpose. The
+derivation goes through a small trait, `Kdf`, so the crate ships no cryptography of its own; the
+`crypt-io` feature supplies HKDF-SHA256 and HKDF-SHA512.
+
+```rust,ignore
+use eyesonly::{HkdfSha256, SecretBytes, Vault};
+
+let vault = Vault::new();
+vault.entry("master.key").private().insert(SecretBytes::from(master))?;
+vault.derive("cookie.key", &["master.key"], b"cookie signing v1", 32, &HkdfSha256)?;
+vault.derive("csrf.key", &["master.key"], b"csrf tokens v1", 32, &HkdfSha256)?;
+```
+
+**Threads.** A vault is `Send + Sync` and cloning it gives another handle to the same entries.
+Reading takes no lock on the secret and, once a thread has read a name, writes to no memory that
+another reader writes to, so reads do not slow down as threads are added. Removing or replacing an
+entry never waits for readers: the entry is closed at once, and the secret is wiped as soon as the
+last reader already inside has finished.
+
+**Events and storage.** An optional observer is told about reads, expiries, failed matches and
+refused locks, by entry name; it never receives any part of a secret. `Store` is the seam for
+keeping a secret between runs: three methods you implement over a keychain, a hardware module or a
+file you encrypt. The crate has no file format of its own.
+
 ## Limits
 
 I would rather you know what this does not do.
@@ -120,6 +200,19 @@ I would rather you know what this does not do.
   Use `SecretString` and `SecretSlice`.
 - **The comparison is written in Rust.** It has no data-dependent exit and the compiler is kept
   from adding one, which is common practice and not a proof.
+- **A private vault entry is a rule of the API, not a wall in memory.** It stops the master key
+  from being fetched because fetching was easy to write. Code in your process that goes around
+  the API is not stopped by it.
+- **The vault does not check passwords.** `matches` compares tokens and keys. A password should
+  be stored as a password hash and checked by the hashing function; I do that in
+  [`auth-gate`](https://crates.io/crates/auth-gate).
+- **An expired entry is refused at once and wiped when it is next touched,** or when you call
+  `purge_expired`. The vault runs no background thread.
+- **A saved entry is as safe as the store you give it.** The crate has no file format and does
+  not encrypt at rest: your `Store` receives the bytes.
+- **A derived key is as good as the function you derive it with.** Use HKDF or BLAKE3's key
+  derivation, from a master key with real randomness in it.
+- **Entry names are not secret.** They appear in events and in `Debug` output.
 
 What each protection means on each system is in [docs/PLATFORM-NOTES.md](./docs/PLATFORM-NOTES.md),
 and the threat model is in [docs/SECURITY.md](./docs/SECURITY.md).
@@ -185,8 +278,16 @@ wrap it: `Secret::from(Zeroized(their_key))`.
 - **Timing-safe comparison** - `ct_eq` for tokens, keys and MAC tags. No `==`.
 - **Careful serde** - `Deserialize` behind the `serde` feature with errors that never quote the
   value; `Serialize` only for types that opt in.
-- **No required dependencies** - `serde` and `zeroize` are optional. Without `std` the crate is
-  `no_std` with `alloc`.
+- **A vault of named secrets** - one-time, timed, scoped and saved entries; private entries;
+  timing-safe `matches`; rotation with `replace`.
+- **Derived keys** - named keys derived from private entries and a label through the `Kdf` trait,
+  with HKDF from `crypt-io` behind a feature.
+- **Reads that scale** - no lock on the secret and no shared writes between readers; removal
+  never waits for readers and wipes as soon as the last one is out.
+- **An event hook** - reads, expiries, failed matches and refused locks, by entry name, never
+  with secret bytes.
+- **No required dependencies** - `serde`, `zeroize` and `crypt-io` are optional. Without `std`
+  the crate is `no_std` with `alloc`.
 
 ## Why Choose eyesonly?
 
@@ -212,16 +313,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-eyesonly = "0.1"
+eyesonly = "0.2"
 
 # With optional features:
-eyesonly = { version = "0.1", features = [
+eyesonly = { version = "0.2", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
+    "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
-# Without std: no operating-system protection, still redacted and wiped
-eyesonly = { version = "0.1", default-features = false }
+# Without std: no vault and no operating-system protection, still redacted and wiped
+eyesonly = { version = "0.2", default-features = false }
 ```
 
 ## Quick Start
@@ -268,22 +370,25 @@ fn main() {
 
 ## Status
 
-0.1.0 is the single-secret layer. Next come a growable secret buffer, a mode that makes a secret
-unreadable between reads, encryption while idle, and a vault of named secrets with lifetimes and
-derived keys. 0.x releases may change the API; changes are listed in the
-[changelog](./CHANGELOG.md).
+0.2 has both layers: the single secret and the vault. Still to come before 1.0 are a growable
+secret buffer, a mode that makes a secret unreadable between reads, and encryption while idle.
+0.x releases may change the API; changes are listed in the [changelog](./CHANGELOG.md).
 
 ## Performance
 
 On the machine these were measured on (Windows 11, x86-64), reading a 32-byte key takes 0.6 ns
 whether it is a plain `Box`, a `secrecy` secret or an `eyesonly` secret. Making and dropping one
 takes 18 ns, against 20 ns for a `Box` and 22 ns for `secrecy`. A secret larger than a quarter of
-a chunk (4 KiB on most systems) gets a mapping of its own, which costs system calls. The full table and the method are in
+a chunk (4 KiB on most systems) gets a mapping of its own, which costs system calls.
+
+Reading a key from the vault by name takes 20 ns on one thread. With eight threads reading the
+same key it takes 32 ns by name and 13 ns through a handle, where a `RwLock<HashMap>` takes 205 ns
+and a `Mutex<HashMap>` 1.1 µs. The full tables and the method are in
 [docs/PERFORMANCE.md](./docs/PERFORMANCE.md).
 
 ## Documentation & Resources
 
-- [API reference](./docs/API.md): every public item with examples
+- [API reference](./docs/API.md): every public item with examples, the vault included
 - [Platform notes](./docs/PLATFORM-NOTES.md): what each protection means on each system
 - [Security](./docs/SECURITY.md): the threat model, the limits, how the unsafe code is checked
 - [Performance](./docs/PERFORMANCE.md): measurements and method
@@ -292,13 +397,13 @@ a chunk (4 KiB on most systems) gets a mapping of its own, which costs system ca
 
 ## Version Compatibility
 
-- **MSRV**: Rust 1.75.
+- **MSRV**: Rust 1.75. The `crypt-io` feature needs 1.85.
 - **Edition**: 2021.
 - **Platforms**: Linux, macOS and Windows are tested. iOS, Android, WebAssembly, FreeBSD and bare
   metal are built in CI; where there is no backend, secrets are redacted and wiped and report that
   nothing more was applied.
 - **API stability**: 0.x releases may change the API.
-- **Features**: `std` (default), `serde`, `zeroize`.
+- **Features**: `std` (default), `serde`, `zeroize`, `crypt-io`.
 
 ### Development Setup
 
@@ -308,6 +413,7 @@ cd eyesonly
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo bench --manifest-path perf/Cargo.toml
+cargo test --manifest-path loom/Cargo.toml --release
 ```
 
 To build on 1.75, copy `ci/msrv.lock` to `Cargo.lock` first: newer releases of some

@@ -28,6 +28,11 @@ report, a worker process inherits credentials it never needed. `eyesonly` closes
 | Written to a crash dump | The storage is left out of dumps on Linux, Android and Windows. |
 | Inherited by a forked child | Plain data is hidden from children on Linux, Android and Apple systems. |
 | Reached by a buffer overrun | Each mapping sits between pages that cannot be read or written. |
+| Passed around a program | A `Vault` holds it by name; code asks for it where it is used. |
+| Kept after it is needed | Vault entries can be one-time, timed or scoped, and are wiped when they end. |
+| A master key read back out | A private vault entry can be matched against and derived from, never fetched. |
+| A token compared with `==` | `Vault::matches` compares without a data-dependent exit and without handing the stored value out. |
+| Sent to a log by the audit trail | Vault events carry the entry's name and what happened, never the value. |
 
 Each operating-system protection is a request that can be refused. `Secret::protection` reports
 what was actually done, and `Secret::strict` refuses to store a value that could not be locked.
@@ -64,11 +69,42 @@ and checked by that function.
 The comparison is written in Rust, not assembly. The compiler is kept from rewriting it with
 `black_box` and by not inlining it, which is the common practice and not a formal guarantee.
 
+## The vault
+
+What the vault adds is about lifetime and access, not about memory: its entries are ordinary
+secrets in the same protected storage.
+
+- **A private entry is a rule of the API.** It cannot be fetched through the vault. It is not
+  hidden from code that reads the process's memory some other way.
+- **A secret is wiped when its entry ends and the last reader has left.** Removing, replacing or
+  expiring an entry closes it to new readers at once. A reader already inside keeps a valid value
+  until it finishes, and the wipe happens then. A `Guard` is such a reader for as long as it
+  lives.
+- **Expiry is checked when an entry is used.** A timed entry is refused from the moment its time
+  is up, and its secret is wiped when the entry is next touched or `purge_expired` is called.
+  There is no background thread. Time comes from a monotonic clock, so setting the system clock
+  does not stretch a lifetime.
+- **`matches` is for tokens and keys.** Its time does not depend on where the values differ. It
+  does depend on the length of the presented value, and it is not a password check: a password
+  should be stored as a password hash and checked by the hashing function.
+- **Derived keys come from the function you supply.** The crate ships no key derivation of its
+  own. With the `crypt-io` feature it calls HKDF from that crate. Derive from a key with real
+  randomness in it, never from a password.
+- **A saved entry leaves the crate's care.** The `Store` receives the secret's bytes. Encrypting
+  them at rest is the store's job.
+- **Names are not secret.** They are kept in ordinary memory and appear in events and `Debug`
+  output.
+- **Each thread remembers the entries it read by name last** (up to sixteen), to avoid a lock on
+  the next read. What it remembers is the entry, not a copy of the secret, and it stops trusting
+  an entry the moment the entry is closed. Dropping the vault closes every entry.
+
 ## Unsafe code
 
 The crate needs `unsafe` to place values in memory it manages and to call the operating system.
-It is kept in three places: the storage type (`src/mem`), the wiping primitives (`src/wipe.rs`)
-and the system backends (`src/sys`). The container types above them are safe code. Every `unsafe`
+It is kept in four places: the storage type (`src/mem`), the wiping primitives (`src/wipe.rs`),
+the system backends (`src/sys`) and the rule that lets vault readers run without a lock
+(`src/vault/gate.rs`, with one use of it in the vault's `Guard`). The container types above them
+are safe code. Every `unsafe`
 block has a comment giving the reason it is sound, and the build denies blocks without one.
 
 How it is checked:
@@ -81,8 +117,15 @@ How it is checked:
   are intact, and that the child can go on making and dropping secrets.
 - Tests that fill and release the pool from many threads check that no two secrets overlap and
   that released memory is zero before it is reused.
+- The vault's read path is checked with the `loom` model checker (`loom/` in the repository),
+  which runs the same source file the crate ships through every interleaving of readers and a
+  remover it can reach: a reader never sees a value that has been taken away, and the value is
+  dropped exactly once. The models are themselves checked against deliberately broken versions
+  of the rule, which they catch.
+- The vault tests run random sequences of calls against a plain model of the lifetime rules, and
+  run readers against writers on many threads with values that report being read after a wipe.
 
 ## Dependencies
 
-With default features the crate has no dependencies. `serde` and `zeroize` are each behind a
-feature of the same name.
+With default features the crate has no dependencies. `serde`, `zeroize` and `crypt-io` are each
+behind a feature of the same name.

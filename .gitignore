@@ -1,5 +1,6 @@
 /target/
 /perf/target/
+/loom/target/
 /perf/Cargo.lock
 /.vscode
 **/*.rs.bk

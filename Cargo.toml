@@ -1,18 +1,18 @@
 [package]
 name = "eyesonly"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0 OR MIT"
 readme = "README.md"
-description = "Hold secrets in memory: redacted in logs, wiped on drop, page-locked, kept out of crash dumps and forked children. No required dependencies; close to drop-in for secrecy."
-keywords = ["secret", "secrecy", "zeroize", "mlock", "password"]
+description = "Hold secrets in memory: redacted in logs, wiped on drop, page-locked, kept out of crash dumps and forked children, with a vault of named secrets. No required dependencies; close to drop-in for secrecy."
+keywords = ["secret", "secrecy", "zeroize", "mlock", "vault"]
 categories = ["cryptography", "memory-management", "no-std"]
 homepage = "https://github.com/jamesgober/eyesonly"
 repository = "https://github.com/jamesgober/eyesonly"
 documentation = "https://docs.rs/eyesonly"
 authors = ["James Gober <me@jamesgober.com>"]
-exclude = ["/.github", "/ci", "/perf", "/.editorconfig"]
+exclude = ["/.github", "/ci", "/perf", "/loom", "/.editorconfig"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -29,10 +29,14 @@ serde = ["dep:serde"]
 # `zeroize::Zeroize` for secrets, and `Zeroized<T>` to hold a type that only
 # implements `Zeroize`.
 zeroize = ["dep:zeroize"]
+# HKDF for the vault's derived keys, from the `crypt-io` crate. Needs Rust
+# 1.85, which is `crypt-io`'s own minimum.
+crypt-io = ["std", "dep:crypt-io"]
 
 [dependencies]
 serde = { version = "1.0.185", optional = true, default-features = false, features = ["alloc"] }
 zeroize = { version = "1.7", optional = true, default-features = false, features = ["alloc"] }
+crypt-io = { version = "1.12", optional = true, default-features = false, features = ["kdf-hkdf"] }
 
 [dev-dependencies]
 serde = { version = "1.0.185", features = ["derive"] }
@@ -46,8 +50,24 @@ required-features = ["serde", "std"]
 name = "zeroize"
 required-features = ["zeroize"]
 
+[[test]]
+name = "vault"
+required-features = ["std"]
+
+[[test]]
+name = "vault_model"
+required-features = ["std"]
+
+[[test]]
+name = "vault_threads"
+required-features = ["std"]
+
 [[example]]
 name = "basic"
+required-features = ["std"]
+
+[[example]]
+name = "vault"
 required-features = ["std"]
 
 [lints.rust]

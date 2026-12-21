@@ -47,6 +47,48 @@
 //! secret, [`Protection::supported`] what the platform can do, and
 //! [`Secret::strict`] refuses to store a value that could not be locked.
 //!
+//! # A vault of named secrets
+//!
+//! With `std`, a `Vault` keeps secrets by name for the whole program.
+//! An entry can live until it is removed, be used once, run out after a
+//! time, last for a scope, or be handed to a storage trait as well. A
+//! private entry can be matched against and used to derive keys, and
+//! never fetched.
+//!
+//! ```
+//! # #[cfg(feature = "std")] {
+//! use std::time::Duration;
+//! use eyesonly::{SecretBytes, SecretString, Vault};
+//!
+//! let vault = Vault::new();
+//! vault.insert("db.password", SecretString::from("hunter2"))?;
+//! vault
+//!     .entry("reset.code")
+//!     .once()
+//!     .expires_in(Duration::from_secs(600))
+//!     .insert(SecretString::from("481516"))?;
+//! vault.entry("master.key").private().insert(SecretBytes::from(vec![0x42; 32]))?;
+//!
+//! // Use a secret in place.
+//! let length = vault.with("db.password", |password: &str| password.len())?;
+//! assert_eq!(length, 7);
+//!
+//! // Check a presented code without reading the stored one.
+//! assert!(vault.matches("reset.code", "481516")?);
+//!
+//! // A private entry cannot be read back.
+//! assert!(vault.with("master.key", |key: &[u8]| key.len()).is_err());
+//! # }
+//! # Ok::<(), eyesonly::Error>(())
+//! ```
+//!
+//! Reading takes no lock on the secret, and removing an entry never
+//! waits for readers: the secret is wiped as soon as the last reader
+//! already inside has finished. Named keys are derived from private
+//! entries through the `Kdf` trait, an optional `Observer` is told what
+//! happens without ever being given a secret, and `Store` is the seam
+//! for keeping a secret between runs.
+//!
 //! # What it does not do
 //!
 //! No library can hide memory from something that is allowed to read
@@ -72,13 +114,15 @@
 //!
 //! # Features
 //!
-//! * `std` (default): the operating-system protections and
+//! * `std` (default): the operating-system protections, the vault and
 //!   `std::error::Error`. Without it the crate is `no_std` and needs
 //!   `alloc`.
 //! * `serde`: `Deserialize` for secrets, and `Serialize` for types that
 //!   opt in with `SerializableSecret`.
 //! * `zeroize`: `zeroize::Zeroize` for [`Secret`], and `Zeroized` to hold
 //!   a type that implements `Zeroize` but not [`Wipe`].
+//! * `crypt-io`: HKDF for the vault's derived keys, from the `crypt-io`
+//!   crate. Needs Rust 1.85.
 //!
 //! With no feature beyond `std` the crate has no dependencies.
 
@@ -98,6 +142,8 @@ mod protection;
 mod secret;
 #[cfg(feature = "std")]
 mod sys;
+#[cfg(feature = "std")]
+mod vault;
 mod wipe;
 
 #[cfg(feature = "serde")]
@@ -115,13 +161,22 @@ pub use crate::secret::{
 #[cfg(feature = "serde")]
 #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub use crate::serde_impl::SerializableSecret;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use crate::vault::{
+    Clock, EntryBuilder, Event, EventKind, Guard, Handle, Kdf, KdfError, Observer, Scope, Store,
+    StoreError, Vault, VaultBuilder,
+};
+#[cfg(feature = "crypt-io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "crypt-io")))]
+pub use crate::vault::{HkdfSha256, HkdfSha512};
 pub use crate::wipe::{wipe_bytes, Wipe};
 #[cfg(feature = "zeroize")]
 #[cfg_attr(docsrs, doc(cfg(feature = "zeroize")))]
 pub use crate::zeroize_impl::Zeroized;
 
 // Compile and run the examples in the README with the rest of the docs.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "std"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 

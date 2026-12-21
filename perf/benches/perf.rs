@@ -29,20 +29,26 @@ fn read(c: &mut Criterion) {
     let theirs: secrecy::SecretBox<[u8; 32]> = secrecy::SecretBox::new(Box::new(KEY));
     let ours = eyesonly::Secret::from(KEY);
 
-    group.bench_function("plain_box", |b| b.iter(|| fold(black_box(&plain).as_slice())));
+    group.bench_function("plain_box", |b| {
+        b.iter(|| fold(black_box(&plain).as_slice()))
+    });
     group.bench_function("secrecy_expose_secret", |b| {
         b.iter(|| fold(black_box(&theirs).expose_secret()))
     });
     group.bench_function("eyesonly_expose_secret", |b| {
         b.iter(|| fold(black_box(&ours).expose_secret()))
     });
-    group.bench_function("eyesonly_with", |b| b.iter(|| black_box(&ours).with(|k| fold(k))));
+    group.bench_function("eyesonly_with", |b| {
+        b.iter(|| black_box(&ours).with(|k| fold(k)))
+    });
     group.finish();
 }
 
 fn create_drop(c: &mut Criterion) {
     let mut group = c.benchmark_group("create_drop_32_bytes");
-    group.bench_function("plain_box", |b| b.iter(|| drop(black_box(Box::new(black_box(KEY))))));
+    group.bench_function("plain_box", |b| {
+        b.iter(|| drop(black_box(Box::new(black_box(KEY)))))
+    });
     group.bench_function("secrecy", |b| {
         b.iter(|| drop(black_box(secrecy::SecretBox::new(Box::new(black_box(KEY))))))
     });
@@ -59,17 +65,27 @@ fn create_drop(c: &mut Criterion) {
         b.iter(|| drop(black_box(String::from(black_box("correct horse bt")))))
     });
     group.bench_function("secrecy", |b| {
-        b.iter(|| drop(black_box(secrecy::SecretString::from(black_box("correct horse bt")))))
+        b.iter(|| {
+            drop(black_box(secrecy::SecretString::from(black_box(
+                "correct horse bt",
+            ))))
+        })
     });
     group.bench_function("eyesonly", |b| {
-        b.iter(|| drop(black_box(eyesonly::SecretString::from(black_box("correct horse bt")))))
+        b.iter(|| {
+            drop(black_box(eyesonly::SecretString::from(black_box(
+                "correct horse bt",
+            ))))
+        })
     });
     group.finish();
 
     // Large enough for a mapping of its own: the price of two system
     // calls each way.
     let mut group = c.benchmark_group("create_drop_64_kib");
-    group.bench_function("plain_vec", |b| b.iter(|| drop(black_box(vec![0x5Au8; 65_536]))));
+    group.bench_function("plain_vec", |b| {
+        b.iter(|| drop(black_box(vec![0x5Au8; 65_536])))
+    });
     group.bench_function("eyesonly", |b| {
         b.iter(|| drop(black_box(eyesonly::SecretBytes::from(vec![0x5Au8; 65_536]))))
     });
@@ -80,7 +96,9 @@ fn hold_many(c: &mut Criterion) {
     // A thousand keys alive at once, then one more made and dropped: the
     // cost of finding room in a pool that is in use.
     let mut group = c.benchmark_group("create_drop_32_bytes_with_1000_alive");
-    let alive: Vec<_> = (0..1_000).map(|i| eyesonly::Secret::from([i as u8; 32])).collect();
+    let alive: Vec<_> = (0..1_000)
+        .map(|i| eyesonly::Secret::from([i as u8; 32]))
+        .collect();
     group.bench_function("eyesonly", |b| {
         b.iter(|| drop(black_box(eyesonly::Secret::from(black_box(KEY)))))
     });
@@ -97,7 +115,9 @@ fn compare(c: &mut Criterion) {
     group.bench_function("plain_eq_equal", |b| {
         b.iter(|| black_box(ours.expose_secret()) == black_box(&same))
     });
-    group.bench_function("eyesonly_ct_eq_equal", |b| b.iter(|| ours.ct_eq(black_box(same))));
+    group.bench_function("eyesonly_ct_eq_equal", |b| {
+        b.iter(|| ours.ct_eq(black_box(same)))
+    });
     group.bench_function("eyesonly_ct_eq_first_byte_differs", |b| {
         b.iter(|| ours.ct_eq(black_box(differs_first)))
     });
@@ -148,7 +168,9 @@ fn threads(c: &mut Criterion) {
     });
     group.bench_function("eyesonly_create_drop", |b| {
         b.iter_custom(|iters| {
-            on_threads(8, iters, || drop(black_box(eyesonly::Secret::from(black_box(KEY)))))
+            on_threads(8, iters, || {
+                drop(black_box(eyesonly::Secret::from(black_box(KEY))))
+            })
         })
     });
     group.finish();

@@ -32,6 +32,25 @@
   - [Traits a secret has, and does not have](#traits-a-secret-has-and-does-not-have)
 - [Type aliases](#type-aliases)
 - [`Protection`](#protection-1)
+- [`Vault`](#vault)
+  - [Making a vault](#making-a-vault)
+  - [Adding entries](#adding-entries)
+  - [Lifetimes](#lifetimes)
+  - [Reading](#reading)
+  - [Private entries](#private-entries)
+  - [`matches`](#matches)
+  - [`derive`](#derive)
+  - [Removing](#removing)
+  - [`contains`, `len`, `is_empty`](#contains-len-is_empty)
+  - [Saved entries: `load` and `erase`](#saved-entries-load-and-erase)
+  - [`Handle`](#handle)
+  - [`Guard`](#guard)
+  - [`Scope`](#scope)
+  - [Threads](#threads)
+  - [`Clock`](#clock)
+  - [`Kdf`, `HkdfSha256` and `HkdfSha512`](#kdf-hkdfsha256-and-hkdfsha512)
+  - [`Store`](#store)
+  - [`Observer`, `Event` and `EventKind`](#observer-event-and-eventkind)
 - [`Error`](#error)
 - [Traits](#traits)
   - [`ExposeSecret` and `ExposeSecretMut`](#exposesecret-and-exposesecretmut)
@@ -51,9 +70,13 @@
 
 | Feature | Default | What it adds |
 |---|---|---|
-| `std` | yes | Protected storage (page locking, dump and fork exclusion, guard pages) and `std::error::Error` for `Error`. Without it the crate is `no_std` and needs `alloc`. |
+| `std` | yes | Protected storage (page locking, dump and fork exclusion, guard pages), the [`Vault`](#vault), and `std::error::Error` for `Error`. Without it the crate is `no_std` and needs `alloc`. |
 | `serde` | no | `Deserialize` for secrets; `Serialize` for types that implement `SerializableSecret`. |
 | `zeroize` | no | `Zeroize` and `ZeroizeOnDrop` for `Secret`; `Zeroized<T>`. |
+| `crypt-io` | no | `HkdfSha256` and `HkdfSha512` for the vault's derived keys, from the `crypt-io` crate. Turns `std` on and needs Rust 1.85. |
+
+The `crypt-io` crate's minimum is Rust 1.85. One of its dependencies, `sha2`, raised its own
+minimum to 1.88 in 0.11.1, so on 1.85 to 1.87 pin it: `cargo update -p sha2 --precise 0.11.0`.
 
 ## Which type to use
 
@@ -310,6 +333,596 @@ if Protection::supported().locked && !got.locked {
 
 [PLATFORM-NOTES.md](./PLATFORM-NOTES.md) says what each field covers on each system.
 
+## `Vault`
+
+```rust
+pub struct Vault { /* ... */ }
+```
+
+A set of named secrets that many threads can use at once. Needs the `std` feature. `Vault` is
+`Clone`, `Send` and `Sync`; a clone is another handle to the same entries, and the secrets are
+wiped when the last handle is dropped.
+
+Every entry is a [`Secret<T>`](#secrett), so it is redacted, wiped and stored in protected memory
+like any other. The vault adds a name, a lifetime and rules about who may read it.
+
+The examples in this section use `?`; each one runs inside a function that returns
+`Result<(), eyesonly::Error>`.
+
+```rust
+use eyesonly::{SecretString, Vault};
+
+let vault = Vault::new();
+vault.insert("db.password", SecretString::from("hunter2"))?;
+
+let length = vault.with("db.password", |password: &str| password.len())?;
+assert_eq!(length, 7);
+assert!(vault.matches("db.password", "hunter2")?);
+```
+
+### Making a vault
+
+```rust
+impl Vault {
+    pub fn new() -> Vault;
+    pub fn builder() -> VaultBuilder;
+}
+
+impl VaultBuilder {
+    pub fn clock(self, clock: impl Clock + 'static) -> Self;
+    pub fn observer(self, observer: impl Observer + 'static) -> Self;
+    pub fn store(self, store: impl Store + 'static) -> Self;
+    pub fn strict(self, strict: bool) -> Self;
+    pub fn build(self) -> Vault;
+}
+```
+
+`Vault::new()` is a vault with the system's monotonic clock, no observer, no store and strict mode
+off. The builder changes any of those:
+
+| Setting | What it does |
+|---|---|
+| `clock` | The [`Clock`](#clock) timed entries are measured on. |
+| `observer` | The [`Observer`](#observer-event-and-eventkind) told about reads, expiries, failed matches and refused locks. |
+| `store` | The [`Store`](#store) that saved entries are written to. |
+| `strict(true)` | Refuse any secret whose memory is not locked in RAM. |
+
+```rust
+use eyesonly::{Event, Vault};
+
+let vault = Vault::builder()
+    .strict(true)
+    .observer(|event: &Event<'_>| eprintln!("{:?} {}", event.kind, event.name))
+    .build();
+```
+
+### Adding entries
+
+```rust
+impl Vault {
+    pub fn insert<T>(&self, name: &str, secret: Secret<T>) -> Result<(), Error>;
+    pub fn scoped<T>(&self, name: &str, secret: Secret<T>) -> Result<Scope, Error>;
+    pub fn entry<'a>(&'a self, name: &'a str) -> EntryBuilder<'a>;
+}
+
+impl EntryBuilder<'_> {
+    pub fn once(self) -> Self;
+    pub fn expires_in(self, ttl: Duration) -> Self;
+    pub fn private(self) -> Self;
+    pub fn saved(self) -> Self;
+    pub fn replace(self) -> Self;
+
+    pub fn insert<T>(self, secret: Secret<T>) -> Result<(), Error>;
+    pub fn scoped<T>(self, secret: Secret<T>) -> Result<Scope, Error>;
+    pub fn derive(self, from: &[&str], label: &[u8], len: usize, kdf: &dyn Kdf)
+        -> Result<(), Error>;
+}
+```
+
+`T` is any type a `Secret` can hold that is also `Send + Sync + 'static`. A name is any text,
+and names are not secret: they appear in events and in `Debug` output.
+
+`insert` adds a secret that lives until it is removed. `entry(name)` starts an entry with options
+and is finished with `insert`, `scoped` or `derive`. The options combine.
+
+| Option | Effect |
+|---|---|
+| `once()` | The first read, take or successful match removes the entry. |
+| `expires_in(ttl)` | The entry is refused once `ttl` has passed on the vault's clock. |
+| `private()` | The entry can never be fetched; see [Private entries](#private-entries). |
+| `saved()` | The secret's bytes are also written to the vault's `Store`. Text and bytes only. |
+| `replace()` | Take the place of an entry of the same name instead of failing. |
+
+```rust
+use std::time::Duration;
+use eyesonly::{SecretString, Vault};
+
+let vault = Vault::new();
+vault
+    .entry("session.token")
+    .expires_in(Duration::from_secs(900))
+    .private()
+    .insert(SecretString::from("7f3a9c"))?;
+assert!(vault.matches("session.token", "7f3a9c")?);
+```
+
+Errors: `AlreadyExists` if the name is taken and `replace()` was not asked for. In a strict
+vault, `LockRefused` or `LockUnsupported` if the secret's memory is not locked. With `saved()`,
+`NoStore` if the vault has none, `NotBytes` if the secret is not text or bytes, and `Store` if the
+store failed, in which case the entry is not added (and with `replace()`, the old entry stays).
+
+Replacing an entry is how a secret is rotated. A reader that is inside the old value finishes
+with the old value; every read that starts afterwards gets the new one, and no reader finds the
+name missing in between.
+
+### Lifetimes
+
+| Lifetime | Made with | Ends |
+|---|---|---|
+| Process | `insert` | when removed, or with the vault |
+| One-time | `entry(name).once()` | at its first read, take or successful match |
+| Timed | `entry(name).expires_in(ttl)` | when the time is up |
+| Scoped | `scoped(name, secret)` | when the returned `Scope` is dropped |
+| Saved | `entry(name).saved()` | as above; also written to the `Store` |
+
+A one-time entry goes to exactly one caller. If several threads read it at once, one gets the
+value and the rest get `NotFound`. A failed `matches` does not use it up.
+
+A timed entry is refused from the moment its time is up. Its secret is wiped the next time
+anything touches the entry, or when [`purge_expired`](#removing) is called; the vault runs no
+background thread. Time is read from a monotonic clock, never the wall clock, so changing the
+system time does not extend or shorten a lifetime.
+
+`scoped` returns a [`Scope`](#scope). Dropping it removes the entry, unless the name has been
+given a new entry in the meantime, which is left alone.
+
+```rust
+use eyesonly::{SecretString, Vault};
+
+let vault = Vault::new();
+{
+    let _scope = vault.scoped("request.token", SecretString::from("abc"))?;
+    assert!(vault.contains("request.token"));
+}
+assert!(!vault.contains("request.token"));
+```
+
+### Reading
+
+```rust
+impl Vault {
+    pub fn with<T, R>(&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, Error>;
+    pub fn get<T>(&self, name: &str) -> Result<Guard<'_, T>, Error>;
+    pub fn take<T>(&self, name: &str) -> Result<Secret<T>, Error>;
+    pub fn handle<T>(&self, name: &str) -> Result<Handle<T>, Error>;
+}
+```
+
+`T` is the secret's value type: `str` for a `SecretString`, `[u8]` for `SecretBytes`, the type
+itself for anything else.
+
+| Call | What you get |
+|---|---|
+| `with` | The value inside a closure. The shortest exposure; prefer it. |
+| `get` | A [`Guard`](#guard) that keeps the value readable until it is dropped. |
+| `take` | The `Secret<T>` itself, moved out. The entry is removed. |
+| `handle` | A [`Handle`](#handle) for reading the same entry many times. |
+
+```rust
+use eyesonly::{ExposeSecret, SecretBytes, SecretString, Vault};
+
+let vault = Vault::new();
+vault.insert("db.password", SecretString::from("hunter2"))?;
+vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+
+let first = vault.with("db.password", |p: &str| p.as_bytes()[0])?;
+assert_eq!(first, b'h');
+
+let key = vault.get::<[u8]>("signing.key")?;
+assert_eq!(key.expose_secret().len(), 32);
+drop(key);
+
+let password = vault.take::<str>("db.password")?;
+assert_eq!(password.expose_secret(), "hunter2");
+assert!(!vault.contains("db.password"));
+```
+
+Errors: `NotFound` if there is no usable entry of that name, `Expired` the first time an entry
+is found out of time (after that it is `NotFound`), `Private` for a private entry, and
+`WrongType` if the entry holds another type. A refused call does not use up a one-time entry.
+`take` also returns `InUse` if another thread is reading the entry at that moment: the entry is
+removed all the same, and wiped when that reader finishes.
+
+It is safe to call the vault from inside a `with` closure, including to remove the entry being
+read.
+
+### Private entries
+
+An entry made with `private()` can be used in two ways only: as the stored side of
+[`matches`](#matches), and as a source for [`derive`](#derive). `with`, `get`, `take` and `handle`
+all return `Private`. There is no way to turn the flag off; to change a private entry, replace it.
+
+This is a rule of the API. It stops the master key from being fetched because fetching was the
+easy thing to write. It is not a barrier in memory against code that goes around the API.
+
+### `matches`
+
+```rust
+impl Vault {
+    pub fn matches(&self, name: &str, candidate: impl AsRef<[u8]>) -> Result<bool, Error>;
+}
+```
+
+Compares a presented value with a stored one, without a data-dependent exit and without handing
+the stored one out. Works on entries that hold text or bytes, private ones included. The length
+of the stored value is not hidden.
+
+```rust
+use eyesonly::{SecretString, Vault};
+
+let vault = Vault::new();
+vault.entry("api.token").private().insert(SecretString::from("s3cr3t"))?;
+assert!(vault.matches("api.token", "s3cr3t")?);
+assert!(!vault.matches("api.token", "guess")?);
+```
+
+A successful match uses up a one-time entry; a failed one does not, and of several matches that
+arrive together only one is told `true`. A failed match is reported to the observer as
+`MatchFailed`.
+
+Errors: `NotFound`, `Expired`, and `NotBytes` if the entry is not text or bytes.
+
+`matches` is for tokens and keys: values with enough randomness that comparing them is the whole
+check. Passwords are a different job. Store a password hash and let the hashing function do the
+comparison; I do that in [`auth-gate`](https://crates.io/crates/auth-gate).
+
+### `derive`
+
+```rust
+impl Vault {
+    pub fn derive(&self, name: &str, from: &[&str], label: &[u8], len: usize, kdf: &dyn Kdf)
+        -> Result<(), Error>;
+}
+```
+
+Derives `len` bytes of key from one or more entries and stores them under `name` as
+`SecretBytes`. `Vault::derive` is shorthand for `entry(name).derive(...)`, which also takes the
+entry options, so a derived key can itself be private, timed or one-time.
+
+- The sources must hold text or bytes. They may be private, which is the usual arrangement.
+- `label` says what the key is for. A different label gives an unrelated key.
+- With several sources, each is prefixed with its length as eight big-endian bytes before they
+  are joined, so the same bytes split differently give a different key. The joined input is held
+  in a `SecretBytes` and wiped.
+- The output is written straight into protected memory.
+- A one-time source is used up by the derivation.
+
+The derivation itself is done by the [`Kdf`](#kdf-hkdfsha256-and-hkdfsha512) you pass.
+
+```rust
+use eyesonly::{HkdfSha256, SecretBytes, Vault};
+
+let vault = Vault::new();
+vault.entry("master").private().insert(SecretBytes::from(vec![0x42u8; 32]))?;
+
+vault.derive("cookie.key", &["master"], b"cookie signing v1", 32, &HkdfSha256)?;
+vault.entry("csrf.key").private().derive(&["master"], b"csrf tokens v1", 32, &HkdfSha256)?;
+
+assert_eq!(vault.with("cookie.key", |key: &[u8]| key.len())?, 32);
+```
+
+Errors: `NotFound` if a source is missing or `from` is empty, `NotBytes` if a source is not text
+or bytes, `Kdf` if the function refuses (asking HKDF-SHA256 for more than 8,160 bytes, for
+example), and the errors of `insert`.
+
+### Removing
+
+```rust
+impl Vault {
+    pub fn remove(&self, name: &str) -> bool;
+    pub fn clear(&self);
+    pub fn purge_expired(&self) -> usize;
+}
+```
+
+`remove` removes one entry and says whether it was there. `clear` removes them all.
+`purge_expired` removes every entry whose time is up and returns how many; call it now and then
+if expired secrets should not stay in memory until something touches them.
+
+Removal never waits. The entry is closed to new readers at once. If nobody is reading it, the
+secret is wiped before the call returns; otherwise it is wiped when the last reader inside
+finishes, which for `with` is when its closure returns and for a `Guard` when the guard is
+dropped.
+
+### `contains`, `len`, `is_empty`
+
+```rust
+impl Vault {
+    pub fn contains(&self, name: &str) -> bool;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+`contains` is true if a usable entry of that name exists; it does not use up a one-time entry.
+`len` counts entries, including ones whose time is up and that nothing has touched since.
+
+### Saved entries: `load` and `erase`
+
+```rust
+impl Vault {
+    pub fn load(&self, name: &str) -> Result<(), Error>;
+    pub fn erase(&self, name: &str) -> Result<(), Error>;
+}
+```
+
+An entry made with `saved()` is in the vault like any other, and its bytes are also handed to
+the vault's [`Store`](#store). `remove` takes it out of memory and leaves the store alone.
+`load` brings a secret back from the store as `SecretBytes`, replacing any entry of that name.
+`erase` removes it from both.
+
+Errors: `NoStore` if the vault has no store, `Store` if the store failed, and from `load`,
+`NotFound` if the store has nothing under that name.
+
+### `Handle`
+
+```rust
+pub struct Handle<T: ?Sized> { /* ... */ }
+
+impl<T> Handle<T> {
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Error>;
+    pub fn get(&self) -> Result<Guard<'_, T>, Error>;
+    pub fn is_live(&self) -> bool;
+}
+```
+
+A resolved name. `Vault::handle` checks the name, the type and that the entry is not private
+once; after that each read goes straight to the entry. It is the fastest way to read, and worth
+it for a secret read on every request. `Handle` is `Clone`, `Send` and `Sync`.
+
+A handle follows one entry, not one name. Once that entry is removed, replaced or out of time,
+the handle returns `NotFound` (or `Expired` the first time); ask the vault for a new handle.
+
+```rust
+use eyesonly::{SecretBytes, Vault};
+
+let vault = Vault::new();
+vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+
+let key = vault.handle::<[u8]>("signing.key")?;
+for _ in 0..3 {
+    let sum: u32 = key.with(|k| k.iter().map(|&b| u32::from(b)).sum())?;
+    assert_eq!(sum, 7 * 32);
+}
+```
+
+### `Guard`
+
+```rust
+pub struct Guard<'a, T: ?Sized> { /* ... */ }
+
+impl<T> ExposeSecret<T> for Guard<'_, T> { /* ... */ }
+```
+
+A secret borrowed from the vault, from `Vault::get` or `Handle::get`. Read it with
+`expose_secret()`. `Debug` prints `[REDACTED]`. A guard borrows the vault or handle it came from.
+
+While a guard lives its secret stays in memory, even if the entry is removed or runs out of time
+meanwhile, so keep one only for as long as the work needs. A guard on a one-time entry owns the
+secret: the entry is gone from the vault as soon as the guard exists.
+
+### `Scope`
+
+```rust
+pub struct Scope { /* ... */ }
+
+impl Scope {
+    pub fn name(&self) -> &str;
+}
+```
+
+Returned by `scoped`. Dropping it removes its entry from the vault.
+
+### Threads
+
+Reading does not lock the secret. A reader announces itself in a slot that belongs to its
+thread, checks that the entry is still open, reads, and clears the slot; removing an entry closes
+it and wipes the secret once no announced reader is left. Nobody waits for anybody.
+
+The first time a thread reads a name it finds the entry in one of sixteen maps, under a shared
+lock. It then remembers the entry (up to sixteen names per thread), and later reads of that name
+take no lock and write to no memory another reader writes to. A `Handle` skips the name
+altogether. Adding, removing and replacing take the exclusive lock of one of the sixteen maps.
+
+The read path is checked with the `loom` model checker and under Miri; see
+[SECURITY.md](./SECURITY.md#unsafe-code). The measurements are in
+[PERFORMANCE.md](./PERFORMANCE.md#the-vault).
+
+### `Clock`
+
+```rust
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+```
+
+The clock timed entries are measured on: the time since some fixed point, which must never go
+backwards. The default is `std::time::Instant`, read only when a vault has timed entries. Supply
+your own to test expiry without waiting, or on a platform with no monotonic clock, such as
+`wasm32-unknown-unknown`.
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use eyesonly::{Clock, Error, SecretString, Vault};
+
+#[derive(Clone, Default)]
+struct TestClock(Arc<AtomicU64>);
+
+impl Clock for TestClock {
+    fn now(&self) -> Duration {
+        Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+let clock = TestClock::default();
+let vault = Vault::builder().clock(clock.clone()).build();
+vault.entry("otp").expires_in(Duration::from_secs(30)).insert(SecretString::from("123456"))?;
+
+clock.0.store(31, Ordering::SeqCst);
+assert_eq!(vault.with("otp", |s: &str| s.len()), Err(Error::Expired));
+```
+
+### `Kdf`, `HkdfSha256` and `HkdfSha512`
+
+```rust
+pub trait Kdf {
+    fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError>;
+}
+
+pub struct KdfError;
+
+// With the `crypt-io` feature:
+pub struct HkdfSha256;
+pub struct HkdfSha512;
+```
+
+The key derivation function behind [`derive`](#derive). `eyesonly` has no cryptography of its
+own, so the function is supplied from outside. It must fill all of `out` and give the same output
+for the same inputs.
+
+With the `crypt-io` feature, `HkdfSha256` and `HkdfSha512` are HKDF (RFC 5869) from the
+[`crypt-io`](https://crates.io/crates/crypt-io) crate, with the source entries as the input
+keying material, the label as the info and no salt. They give up to 8,160 and 16,320 bytes. HKDF
+with no salt is right when the input is already a strong key; do not derive from a password.
+
+Without the feature, implement `Kdf` over the function you already use: HKDF with `secret` as
+the input keying material and `label` as the info, or BLAKE3's `derive_key` with `label` as the
+context. Do not use a bare hash, and do not write your own.
+
+```rust
+use eyesonly::{Kdf, KdfError};
+
+struct MyHkdf;
+
+impl Kdf for MyHkdf {
+    fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError> {
+        // hkdf::Hkdf::<Sha256>::new(None, secret).expand(label, out).map_err(|_| KdfError)
+        Err(KdfError)
+    }
+}
+```
+
+### `Store`
+
+```rust
+pub trait Store: Send + Sync {
+    fn save(&self, name: &str, secret: &[u8]) -> Result<(), StoreError>;
+    fn load(&self, name: &str) -> Result<Option<SecretBytes>, StoreError>;
+    fn delete(&self, name: &str) -> Result<(), StoreError>;
+}
+
+pub struct StoreError;
+```
+
+Where saved entries are kept between runs. This is only the seam: the store receives the
+secret's bytes and is responsible for what happens to them. Implement it over the operating
+system's keychain, a hardware module, or a file you encrypt yourself. `StoreError` carries no
+detail on purpose; what a store knows about a failure may be sensitive, and the store is the
+place to log it.
+
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+use eyesonly::{ExposeSecret, SecretBytes, SecretString, Store, StoreError, Vault};
+
+// An in-memory store, to show the shape. A real one would encrypt.
+#[derive(Default)]
+struct MemoryStore(Mutex<HashMap<String, SecretBytes>>);
+
+impl Store for MemoryStore {
+    fn save(&self, name: &str, secret: &[u8]) -> Result<(), StoreError> {
+        let mut map = self.0.lock().map_err(|_| StoreError)?;
+        map.insert(name.to_owned(), SecretBytes::from(secret));
+        Ok(())
+    }
+    fn load(&self, name: &str) -> Result<Option<SecretBytes>, StoreError> {
+        let map = self.0.lock().map_err(|_| StoreError)?;
+        Ok(map.get(name).map(|s| SecretBytes::from(s.expose_secret())))
+    }
+    fn delete(&self, name: &str) -> Result<(), StoreError> {
+        let mut map = self.0.lock().map_err(|_| StoreError)?;
+        map.remove(name);
+        Ok(())
+    }
+}
+
+let vault = Vault::builder().store(MemoryStore::default()).build();
+vault.entry("api.token").saved().insert(SecretString::from("s3cr3t"))?;
+
+vault.remove("api.token");          // gone from memory, still in the store
+vault.load("api.token")?;
+assert!(vault.matches("api.token", "s3cr3t")?);
+```
+
+### `Observer`, `Event` and `EventKind`
+
+```rust
+pub trait Observer: Send + Sync {
+    fn on_event(&self, event: &Event<'_>);
+}
+
+#[non_exhaustive]
+pub struct Event<'a> {
+    pub kind: EventKind,
+    pub name: &'a str,
+}
+
+#[non_exhaustive]
+pub enum EventKind {
+    Read,
+    Expired,
+    MatchFailed,
+    LockFailed,
+    StrictRefused,
+}
+```
+
+The event hook. An event has the entry's name and what happened, and never any part of a secret.
+Any closure `Fn(&Event<'_>) + Send + Sync` is an observer.
+
+| Kind | When |
+|---|---|
+| `Read` | A secret was read, borrowed or taken. |
+| `Expired` | A timed entry ran out of time and was removed. |
+| `MatchFailed` | A presented value did not match the stored one. |
+| `LockFailed` | A secret was stored, but the system would not lock its memory. |
+| `StrictRefused` | A strict vault refused a secret because its memory is not locked. |
+
+A vault with no observer pays nothing for the hook. With one, `on_event` runs on the thread that
+caused the event, inside that vault call, so keep it short: bump a counter, push to a queue.
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use eyesonly::{Event, EventKind, SecretString, Vault};
+
+let failures = Arc::new(AtomicUsize::new(0));
+let seen = Arc::clone(&failures);
+let vault = Vault::builder()
+    .observer(move |event: &Event<'_>| {
+        if event.kind == EventKind::MatchFailed {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .build();
+
+vault.insert("api.token", SecretString::from("s3cr3t"))?;
+assert!(!vault.matches("api.token", "guess")?);
+assert_eq!(failures.load(Ordering::Relaxed), 1);
+```
+
 ## `Error`
 
 ```rust
@@ -318,14 +931,34 @@ pub enum Error {
     LockUnsupported,
     LockRefused,
     InvalidUtf8,
+    NotFound,
+    AlreadyExists,
+    Expired,
+    Private,
+    WrongType,
+    NotBytes,
+    InUse,
+    Kdf,
+    Store,
+    NoStore,
 }
 ```
 
 | Variant | From | `code()` |
 |---|---|---|
-| `LockUnsupported` | `Secret::strict` on a platform or build that cannot lock memory | `lock_unsupported` |
-| `LockRefused` | `Secret::strict` when the system refused the lock | `lock_refused` |
+| `LockUnsupported` | `Secret::strict`, or a strict vault, on a platform or build that cannot lock memory | `lock_unsupported` |
+| `LockRefused` | `Secret::strict`, or a strict vault, when the system refused the lock | `lock_refused` |
 | `InvalidUtf8` | `SecretBytes::into_string` | `invalid_utf8` |
+| `NotFound` | The vault has no usable entry of that name: never added, removed, replaced, or a one-time entry already used | `not_found` |
+| `AlreadyExists` | Adding an entry under a name that is taken, without `replace()` | `already_exists` |
+| `Expired` | The first use of a timed entry after its time ran out | `expired` |
+| `Private` | Fetching a private entry | `private` |
+| `WrongType` | Fetching an entry as another type than it holds | `wrong_type` |
+| `NotBytes` | `matches`, `derive` or `saved()` on an entry that is not text or bytes | `not_bytes` |
+| `InUse` | `Vault::take` while another thread was reading the entry | `in_use` |
+| `Kdf` | The key derivation function failed | `kdf` |
+| `Store` | The secret store failed | `store` |
+| `NoStore` | `saved()`, `load` or `erase` on a vault with no store | `no_store` |
 
 `Error` is `Copy`, implements `Display`, and with `std` implements `std::error::Error`. `code()`
 returns a short stable name for logs and metrics. No error carries any part of a secret.

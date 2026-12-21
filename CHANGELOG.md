@@ -11,6 +11,49 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+The vault: named secrets with lifetimes, for many threads.
+
+### Added
+
+- `Vault`: a set of named secrets, `Send + Sync` and cheap to clone. `insert`, `with`, `get`,
+  `take`, `handle`, `remove`, `clear`, `contains`, `len`, `is_empty`. Needs `std`.
+- Entry lifetimes through `Vault::entry`: `once()` for an entry that is used up by its first
+  read, take or successful match; `expires_in()` for one that runs out on a monotonic clock;
+  `Vault::scoped` for one that is removed when the returned `Scope` is dropped; `saved()` for one
+  that is also written to a `Store`; `replace()` to rotate a secret in place.
+- Private entries (`private()`): never fetched, only matched against and derived from.
+- `Vault::matches`: compares a presented token or key with a stored one, with no data-dependent
+  exit and without handing the stored value out.
+- `Vault::derive` and the `Kdf` trait: a named key derived from one or more entries and a label,
+  written straight into protected memory.
+- `crypt-io` feature: `HkdfSha256` and `HkdfSha512`, HKDF from the `crypt-io` crate, for derived
+  keys.
+- `Handle`: a resolved name, for reading one secret many times at full speed. `Guard`: a secret
+  borrowed from the vault.
+- `Store`: the seam for keeping a secret between runs, with `Vault::load` and `Vault::erase`. The
+  crate has no file format and does not encrypt at rest.
+- `Observer`, `Event`, `EventKind`: an optional hook told about reads, expiries, failed matches,
+  failed locks and strict-mode refusals, by entry name. It never receives any part of a secret.
+- `Clock`: the monotonic clock timed entries are measured on, replaceable for tests and for
+  platforms without one.
+- `VaultBuilder::strict`: a vault that refuses any secret whose memory is not locked.
+- `Error` variants `NotFound`, `AlreadyExists`, `Expired`, `Private`, `WrongType`, `NotBytes`,
+  `InUse`, `Kdf`, `Store`, `NoStore`.
+
+### Notes
+
+- Reading a vault entry takes no lock on the secret. Removing or replacing an entry never waits
+  for readers: the entry is closed at once and the secret is wiped when the last reader inside
+  has finished. The rule that makes this safe is checked with the `loom` model checker and under
+  Miri.
+- The crate still has no required dependencies and still builds on Rust 1.75. The `crypt-io`
+  feature needs Rust 1.85, which is that crate's minimum. `sha2`, which it depends on, raised its
+  own minimum to 1.88 in 0.11.1, so on 1.85 to 1.87 pin `sha2` to 0.11.0.
+- The vault compares tokens and keys. It does not check passwords: store a password hash and
+  let the hashing function compare.
+
 ## [0.1.0] - 2026-12-20
 
 The first release: one secret value, held properly.
@@ -53,5 +96,6 @@ The first release: one secret value, held properly.
 - The names follow `secrecy` 0.10 so that most code moves over by changing the import. The
   README lists the differences.
 
-[Unreleased]: https://github.com/jamesgober/eyesonly/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jamesgober/eyesonly/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jamesgober/eyesonly/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/eyesonly/releases/tag/v0.1.0
